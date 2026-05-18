@@ -1,0 +1,4 @@
+[http]
+multiplexing = false
+low-speed-limit = 1
+timeout = 120
