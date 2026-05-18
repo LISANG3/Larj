@@ -552,6 +552,7 @@ mod tests {
             icon: None,
             args: None,
             is_folder: false,
+            prefer_activate_existing: false,
         });
         let mut app = LarjApp::new(settings);
         app.app_editor = Some(AppEditor {
@@ -578,6 +579,7 @@ mod tests {
             icon: None,
             args: Some("--old".to_string()),
             is_folder: false,
+            prefer_activate_existing: false,
         });
         let mut app = LarjApp::new(settings);
         app.app_editor = Some(AppEditor {
@@ -610,6 +612,7 @@ mod tests {
             icon: None,
             args: None,
             is_folder: false,
+            prefer_activate_existing: false,
         });
         settings.custom_apps.push(crate::config::CustomApp {
             name: "B".to_string(),
@@ -617,6 +620,7 @@ mod tests {
             icon: None,
             args: None,
             is_folder: false,
+            prefer_activate_existing: false,
         });
         let mut app = LarjApp::new(settings);
 
@@ -635,6 +639,7 @@ mod tests {
             icon: None,
             args: None,
             is_folder: false,
+            prefer_activate_existing: false,
         });
         settings.custom_apps.push(crate::config::CustomApp {
             name: "B".to_string(),
@@ -642,6 +647,7 @@ mod tests {
             icon: None,
             args: None,
             is_folder: false,
+            prefer_activate_existing: false,
         });
         let mut app = LarjApp::new(settings);
 
@@ -906,6 +912,7 @@ impl LarjApp {
                     icon,
                     args,
                     is_folder,
+                    prefer_activate_existing: false,
                 });
                 self.status = "已添加应用".to_string();
             }

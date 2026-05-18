@@ -1,4 +1,5 @@
 pub mod config;
+pub mod config_import;
 pub mod desktop_entry;
 pub mod fonts;
 pub mod icons;

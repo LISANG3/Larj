@@ -162,6 +162,7 @@ mod tests {
             icon: Some("kitty".to_string()),
             args: Some("--class larj".to_string()),
             is_folder: false,
+            prefer_activate_existing: false,
         }];
 
         let apps = configured_apps(&discovered, &custom);
@@ -225,6 +226,7 @@ mod tests {
             icon: None,
             args: None,
             is_folder: false,
+            prefer_activate_existing: false,
         }];
 
         let suggestions = addable_desktop_apps(&discovered, &custom);
@@ -246,6 +248,7 @@ mod tests {
             icon: None,
             args: None,
             is_folder: false,
+            prefer_activate_existing: false,
         }];
 
         let apps = configured_apps(&discovered, &custom);

@@ -152,6 +152,50 @@ fn default_clipboard_auto_paste() -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeySettings {
+    #[serde(default = "default_hotkey_trigger_key")]
+    pub trigger_key: String,
+    #[serde(default = "default_hotkey_fallback_keys")]
+    pub fallback_keys: Vec<String>,
+    #[serde(default = "default_hotkey_enabled")]
+    pub enabled: bool,
+}
+
+impl Default for HotkeySettings {
+    fn default() -> Self {
+        Self {
+            trigger_key: default_hotkey_trigger_key(),
+            fallback_keys: default_hotkey_fallback_keys(),
+            enabled: default_hotkey_enabled(),
+        }
+    }
+}
+
+fn default_hotkey_trigger_key() -> String {
+    "xbutton2".to_string()
+}
+
+fn default_hotkey_fallback_keys() -> Vec<String> {
+    vec!["ctrl+space".to_string()]
+}
+
+fn default_hotkey_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartSettings {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl Default for AutostartSettings {
+    fn default() -> Self {
+        Self { enabled: false }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomApp {
     pub name: String,
     pub exec: String,
@@ -161,6 +205,8 @@ pub struct CustomApp {
     pub args: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_folder: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prefer_activate_existing: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -175,6 +221,10 @@ pub struct Settings {
     pub launcher: LauncherSettings,
     #[serde(default)]
     pub clipboard: ClipboardSettings,
+    #[serde(default)]
+    pub hotkey: HotkeySettings,
+    #[serde(default)]
+    pub autostart: AutostartSettings,
     #[serde(default)]
     pub custom_apps: Vec<CustomApp>,
 }
@@ -199,6 +249,8 @@ impl Default for Settings {
             },
             launcher: LauncherSettings::default(),
             clipboard: ClipboardSettings::default(),
+            hotkey: HotkeySettings::default(),
+            autostart: AutostartSettings::default(),
             custom_apps: Vec::new(),
         }
     }
@@ -276,11 +328,15 @@ mod tests {
         assert!(settings.clipboard.enabled);
         assert_eq!(settings.clipboard.max_items, 30);
         assert!(settings.clipboard.auto_paste);
+        assert_eq!(settings.hotkey.trigger_key, "xbutton2");
+        assert_eq!(settings.hotkey.fallback_keys, vec!["ctrl+space"]);
+        assert!(settings.hotkey.enabled);
+        assert!(!settings.autostart.enabled);
         assert!(settings.custom_apps.is_empty());
     }
 
     #[test]
-    fn serialized_settings_use_launcher_layout_without_dead_window_size_or_hotkey() {
+    fn serialized_settings_use_launcher_layout_and_hotkey_block() {
         let raw = toml::to_string_pretty(&Settings::default()).unwrap();
 
         assert!(raw.contains("[launcher]"));
@@ -291,8 +347,10 @@ mod tests {
         assert!(raw.contains("auto_paste = true"));
         assert!(!raw.contains("width ="));
         assert!(!raw.contains("height ="));
-        assert!(!raw.contains("[hotkey]"));
-        assert!(!raw.contains("trigger ="));
+        assert!(raw.contains("[hotkey]"));
+        assert!(raw.contains("trigger_key = \"xbutton2\""));
+        assert!(raw.contains("[autostart]"));
+        assert!(raw.contains("enabled = false"));
     }
 
     #[test]
@@ -315,7 +373,12 @@ mod tests {
             icon: Some("kitty".to_string()),
             args: Some("--class larj".to_string()),
             is_folder: false,
+            prefer_activate_existing: true,
         });
+        settings.hotkey.trigger_key = "ctrl+space".to_string();
+        settings.hotkey.fallback_keys = vec!["alt+space".to_string()];
+        settings.hotkey.enabled = false;
+        settings.autostart.enabled = true;
 
         save_settings(&path, &settings).unwrap();
         let loaded = load_settings(&path).unwrap();
@@ -337,6 +400,11 @@ mod tests {
         assert_eq!(loaded.custom_apps[0].icon.as_deref(), Some("kitty"));
         assert_eq!(loaded.custom_apps[0].args.as_deref(), Some("--class larj"));
         assert!(!loaded.custom_apps[0].is_folder);
+        assert!(loaded.custom_apps[0].prefer_activate_existing);
+        assert_eq!(loaded.hotkey.trigger_key, "ctrl+space");
+        assert_eq!(loaded.hotkey.fallback_keys, vec!["alt+space"]);
+        assert!(!loaded.hotkey.enabled);
+        assert!(loaded.autostart.enabled);
     }
 
     #[test]
@@ -442,5 +510,6 @@ exec = "kitty"
         assert_eq!(loaded.custom_apps.len(), 1);
         assert_eq!(loaded.custom_apps[0].args, None);
         assert!(!loaded.custom_apps[0].is_folder);
+        assert!(!loaded.custom_apps[0].prefer_activate_existing);
     }
 }

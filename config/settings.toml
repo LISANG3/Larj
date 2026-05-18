@@ -36,6 +36,14 @@ enabled = true
 max_items = 30
 auto_paste = true
 
+[hotkey]
+trigger_key = "xbutton2"
+fallback_keys = ["ctrl+space"]
+enabled = true
+
+[autostart]
+enabled = false
+
 [[custom_apps]]
 name = "Obsidian"
 exec = "/usr/bin/obsidian"

@@ -1,7 +1,13 @@
-use anyhow::Result;
-use std::fs;
+use std::{env, ffi::OsString, fs, path::Path};
+
+use anyhow::{bail, Result};
 
 fn main() -> Result<()> {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    if !args.is_empty() {
+        return run_command(&args);
+    }
+
     fs::create_dir_all("logs")?;
     let log_file = fs::OpenOptions::new()
         .create(true)
@@ -19,4 +25,19 @@ fn main() -> Result<()> {
         .init();
 
     larj_rust::ui::run()
+}
+
+fn run_command(args: &[OsString]) -> Result<()> {
+    let args = args_as_str(args);
+    let ["import", "--from", from] = args.as_slice() else {
+        bail!("usage: larj-rust import --from <path>");
+    };
+
+    let imported = larj_rust::config_import::import_from(Path::new(from))?;
+    larj_rust::config::save_settings(&larj_rust::config::default_settings_path(), &imported)?;
+    Ok(())
+}
+
+fn args_as_str(args: &[OsString]) -> Vec<&str> {
+    args.iter().filter_map(|arg| arg.to_str()).collect()
 }
