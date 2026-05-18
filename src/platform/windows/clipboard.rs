@@ -1,0 +1,30 @@
+use anyhow::{anyhow, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardItem {
+    pub raw_line: String,
+    pub preview: String,
+    pub kind: ClipboardItemKind,
+    pub image_preview: Option<ClipboardImagePreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardItemKind {
+    Text,
+    Binary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImagePreview {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+pub fn load_history(_max_items: usize) -> Result<Vec<ClipboardItem>> {
+    Err(anyhow!("Windows clipboard history: not implemented yet"))
+}
+
+pub fn restore_item(_raw_line: &str, _auto_paste: bool) -> Result<()> {
+    Err(anyhow!("Windows clipboard history: not implemented yet"))
+}

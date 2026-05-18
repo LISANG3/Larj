@@ -3,25 +3,25 @@ use std::{collections::HashMap, env, path::Path};
 use anyhow::{bail, Result};
 use eframe::egui;
 
-use crate::clipboard::{load_history, restore_item, ClipboardItem};
-use crate::compositor::{try_apply_live_layout, try_apply_startup_placement};
 use crate::config::{
     default_settings_path, load_settings, save_settings, CompositorIntegration, LauncherSettings,
     SearchKind, SearchProviderPreference, Settings, WindowPlacement,
 };
-use crate::external_click::ExternalClickDetector;
 use crate::fonts::{cjk_font_candidates, first_existing_font, font_face_index};
 use crate::icons::resolve_icon_path;
-use crate::launcher::{
-    addable_desktop_apps, configured_apps, discover_apps, launch_app_entry, open_path, AppEntry,
-};
+use crate::launcher::{addable_desktop_apps, configured_apps, AppEntry};
 use crate::layout::{
     launcher_window_dimensions, normalized_launcher_columns, normalized_launcher_rows,
     LAUNCHER_CARD_HEIGHT, LAUNCHER_HORIZONTAL_SPACING, LAUNCHER_VERTICAL_SPACING,
     MAX_LAUNCHER_COLUMNS, MAX_LAUNCHER_ROWS, MIN_LAUNCHER_COLUMNS, MIN_LAUNCHER_ROWS,
 };
 use crate::panel_state::{app_button_id, file_result_id, PanelMode};
-use crate::search::{detect_provider_with_preference, search, SearchProvider, SearchResult};
+use crate::platform::clipboard::{load_history, restore_item, ClipboardItem};
+use crate::platform::compositor::{try_apply_live_layout, try_apply_startup_placement};
+use crate::platform::external_click::ExternalClickDetector;
+use crate::platform::launcher::{discover_apps, launch_app_entry, open_path};
+use crate::platform::search::{detect_provider_with_preference, search, SearchProvider};
+use crate::search::SearchResult;
 
 pub fn run() -> Result<()> {
     ensure_display_available()?;

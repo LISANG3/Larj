@@ -1,12 +1,10 @@
-pub mod clipboard;
-pub mod compositor;
 pub mod config;
 pub mod desktop_entry;
-pub mod external_click;
 pub mod fonts;
 pub mod icons;
 pub mod launcher;
 pub mod layout;
 pub mod panel_state;
+pub mod platform;
 pub mod search;
 pub mod ui;
