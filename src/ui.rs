@@ -9,7 +9,7 @@ use crate::config::{
 };
 use crate::fonts::{cjk_font_candidates, first_existing_font, font_face_index};
 use crate::icons::resolve_icon_path;
-use crate::launcher::{addable_desktop_apps, configured_apps, AppEntry};
+use crate::launcher::{addable_desktop_apps, configured_apps, launch_app_entry, AppEntry};
 use crate::layout::{
     launcher_window_dimensions, normalized_launcher_columns, normalized_launcher_rows,
     LAUNCHER_CARD_HEIGHT, LAUNCHER_HORIZONTAL_SPACING, LAUNCHER_VERTICAL_SPACING,
@@ -19,7 +19,7 @@ use crate::panel_state::{app_button_id, file_result_id, PanelMode};
 use crate::platform::clipboard::{load_history, restore_item, ClipboardItem};
 use crate::platform::compositor::{try_apply_live_layout, try_apply_startup_placement};
 use crate::platform::external_click::ExternalClickDetector;
-use crate::platform::launcher::{discover_apps, launch_app_entry, open_path};
+use crate::platform::launcher::{discover_apps, open_path};
 use crate::platform::search::{detect_provider_with_preference, search, SearchProvider};
 use crate::search::{index_state, request_index_rebuild, SearchIndexState, SearchResult};
 
@@ -180,7 +180,7 @@ struct AppEditorLayout {
 
 fn app_editor_layout() -> AppEditorLayout {
     AppEditorLayout {
-        base_height: 286.0,
+        base_height: 316.0,
         suggestion_max_height: 148.0,
         action_row_height: 32.0,
     }
@@ -208,6 +208,7 @@ struct AppEditor {
     icon: String,
     args: String,
     is_folder: bool,
+    prefer_activate_existing: bool,
 }
 
 pub struct LarjApp {
@@ -508,6 +509,7 @@ mod tests {
             icon: Some("kitty".to_string()),
             args: None,
             is_folder: false,
+            prefer_activate_existing: false,
             custom_index: None,
         };
 
@@ -527,6 +529,7 @@ mod tests {
             icon: "folder".to_string(),
             args: "--select".to_string(),
             is_folder: true,
+            prefer_activate_existing: true,
         });
 
         assert!(app.save_app_editor());
@@ -540,6 +543,7 @@ mod tests {
             Some("--select")
         );
         assert!(app.settings.custom_apps[0].is_folder);
+        assert!(app.settings.custom_apps[0].prefer_activate_existing);
         assert_eq!(app.status, "已添加应用");
         assert_eq!(app.view, AppView::Launcher);
     }
@@ -563,6 +567,7 @@ mod tests {
             icon: "kitty".to_string(),
             args: String::new(),
             is_folder: false,
+            prefer_activate_existing: false,
         });
 
         assert!(!app.save_app_editor());
@@ -590,6 +595,7 @@ mod tests {
             icon: "kitty".to_string(),
             args: "--single-instance".to_string(),
             is_folder: true,
+            prefer_activate_existing: true,
         });
 
         assert!(app.save_app_editor());
@@ -602,6 +608,7 @@ mod tests {
             Some("--single-instance")
         );
         assert!(app.settings.custom_apps[0].is_folder);
+        assert!(app.settings.custom_apps[0].prefer_activate_existing);
     }
 
     #[test]
@@ -668,6 +675,7 @@ mod tests {
             icon: String::new(),
             args: "old".to_string(),
             is_folder: true,
+            prefer_activate_existing: true,
         };
         let suggestion = crate::desktop_entry::DesktopEntry {
             name: "Kitty".to_string(),
@@ -682,6 +690,7 @@ mod tests {
         assert_eq!(editor.icon, "kitty");
         assert!(editor.args.is_empty());
         assert!(!editor.is_folder);
+        assert!(!editor.prefer_activate_existing);
     }
 
     #[test]
@@ -693,6 +702,7 @@ mod tests {
             icon: String::new(),
             args: String::new(),
             is_folder: false,
+            prefer_activate_existing: false,
         };
         let suggestions = vec![
             crate::desktop_entry::DesktopEntry {
@@ -722,6 +732,7 @@ mod tests {
             icon: String::new(),
             args: String::new(),
             is_folder: false,
+            prefer_activate_existing: false,
         };
         let suggestions = (0..12)
             .map(|index| crate::desktop_entry::DesktopEntry {
@@ -826,6 +837,7 @@ impl LarjApp {
             icon: String::new(),
             args: String::new(),
             is_folder: false,
+            prefer_activate_existing: false,
         });
         self.view = AppView::AppEditor;
         self.status = "添加应用".to_string();
@@ -844,6 +856,7 @@ impl LarjApp {
             icon: source.icon.clone().unwrap_or_default(),
             args: source.args.clone().unwrap_or_default(),
             is_folder: source.is_folder,
+            prefer_activate_existing: source.prefer_activate_existing,
         });
         self.view = AppView::AppEditor;
         self.status = "编辑应用".to_string();
@@ -871,6 +884,7 @@ impl LarjApp {
             args => Some(args.to_string()),
         };
         let is_folder = editor.is_folder;
+        let prefer_activate_existing = editor.prefer_activate_existing;
 
         let editing_index = match editor.mode {
             AppEditorMode::Existing(index) => Some(index),
@@ -900,6 +914,8 @@ impl LarjApp {
                 self.settings.custom_apps[index].icon = icon;
                 self.settings.custom_apps[index].args = args;
                 self.settings.custom_apps[index].is_folder = is_folder;
+                self.settings.custom_apps[index].prefer_activate_existing =
+                    prefer_activate_existing;
                 self.status = "已更新应用".to_string();
             }
             Some(_) => {
@@ -913,7 +929,7 @@ impl LarjApp {
                     icon,
                     args,
                     is_folder,
-                    prefer_activate_existing: false,
+                    prefer_activate_existing,
                 });
                 self.status = "已添加应用".to_string();
             }
@@ -1627,6 +1643,8 @@ impl LarjApp {
                 editor_text_row(ui, "图标", &mut editor.icon);
                 ui.add_space(8.0);
                 ui.checkbox(&mut editor.is_folder, "作为文件夹打开");
+                ui.add_space(6.0);
+                ui.checkbox(&mut editor.prefer_activate_existing, "优先激活已有窗口");
                 if matches!(editor.mode, AppEditorMode::New) && !add_suggestions.is_empty() {
                     ui.add_space(10.0);
                     thin_separator(ui);
@@ -1799,6 +1817,7 @@ fn apply_desktop_suggestion(
     editor.icon = suggestion.icon.clone().unwrap_or_default();
     editor.args.clear();
     editor.is_folder = false;
+    editor.prefer_activate_existing = false;
 }
 
 fn render_desktop_suggestion_picker(

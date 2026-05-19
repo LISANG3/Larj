@@ -5,10 +5,10 @@ use anyhow::{Context, Result};
 
 use crate::config::CustomApp;
 use crate::desktop_entry::DesktopEntry;
+use crate::platform::activate::activate_existing;
 
 pub use crate::platform::launcher::{
-    discover_apps, discover_in_dirs, launch_app_entry, launch_exec, launch_exec_with_args,
-    open_path,
+    discover_apps, discover_in_dirs, launch_exec, launch_exec_with_args, open_path,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +18,7 @@ pub struct AppEntry {
     pub icon: Option<String>,
     pub args: Option<String>,
     pub is_folder: bool,
+    pub prefer_activate_existing: bool,
     pub custom_index: Option<usize>,
 }
 
@@ -54,10 +55,32 @@ pub fn configured_apps(discovered: &[DesktopEntry], custom: &[CustomApp]) -> Vec
                 .filter(|args| !args.is_empty())
                 .map(ToOwned::to_owned),
             is_folder: app.is_folder,
+            prefer_activate_existing: app.prefer_activate_existing,
             custom_index: Some(index),
         });
     }
     apps
+}
+
+pub fn launch_app_entry(app: &AppEntry) -> Result<()> {
+    launch_app_entry_with_handlers(app, activate_existing, open_path, launch_exec_with_args)
+}
+
+fn launch_app_entry_with_handlers(
+    app: &AppEntry,
+    mut activate: impl FnMut(&str) -> Result<bool>,
+    mut open: impl FnMut(&str) -> Result<()>,
+    mut launch: impl FnMut(&str, Option<&str>) -> Result<()>,
+) -> Result<()> {
+    if app.prefer_activate_existing && activate(&app.name)? {
+        return Ok(());
+    }
+
+    if app.is_folder {
+        open(&app.exec)
+    } else {
+        launch(&app.exec, app.args.as_deref())
+    }
 }
 
 pub fn addable_desktop_apps(
@@ -172,6 +195,7 @@ mod tests {
         assert_eq!(apps[0].exec, "kitty --working-directory ~/Projects");
         assert_eq!(apps[0].args.as_deref(), Some("--class larj"));
         assert!(!apps[0].is_folder);
+        assert!(!apps[0].prefer_activate_existing);
         assert_eq!(apps[0].custom_index, Some(0));
     }
 
@@ -255,5 +279,84 @@ mod tests {
 
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].icon.as_deref(), Some("kitty"));
+    }
+
+    #[test]
+    fn configured_apps_preserve_activation_preference() {
+        let custom = vec![CustomApp {
+            name: "Weixin".to_string(),
+            exec: "D:/APP/Weixin/Weixin.exe".to_string(),
+            icon: None,
+            args: None,
+            is_folder: false,
+            prefer_activate_existing: true,
+        }];
+
+        let apps = configured_apps(&[], &custom);
+
+        assert!(apps[0].prefer_activate_existing);
+    }
+
+    #[test]
+    fn preferred_activation_skips_launch_when_window_is_found() {
+        let app = AppEntry {
+            name: "Weixin".to_string(),
+            exec: "D:/APP/Weixin/Weixin.exe".to_string(),
+            icon: None,
+            args: None,
+            is_folder: false,
+            prefer_activate_existing: true,
+            custom_index: Some(0),
+        };
+        let launched = std::cell::Cell::new(false);
+
+        launch_app_entry_with_handlers(
+            &app,
+            |_| Ok(true),
+            |_| {
+                launched.set(true);
+                Ok(())
+            },
+            |_, _| {
+                launched.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(!launched.get());
+    }
+
+    #[test]
+    fn preferred_activation_falls_back_to_launch_when_window_is_missing() {
+        let app = AppEntry {
+            name: "Weixin".to_string(),
+            exec: "D:/APP/Weixin/Weixin.exe".to_string(),
+            icon: None,
+            args: Some("--quiet".to_string()),
+            is_folder: false,
+            prefer_activate_existing: true,
+            custom_index: Some(0),
+        };
+        let launched = std::cell::RefCell::new(None);
+
+        launch_app_entry_with_handlers(
+            &app,
+            |_| Ok(false),
+            |_| Ok(()),
+            |exec, args| {
+                *launched.borrow_mut() = Some((exec.to_string(), args.map(ToOwned::to_owned)));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            *launched.borrow(),
+            Some((
+                "D:/APP/Weixin/Weixin.exe".to_string(),
+                Some("--quiet".to_string())
+            ))
+        );
     }
 }
