@@ -24,7 +24,11 @@ fn main() -> Result<()> {
         })
         .init();
 
-    larj_rust::ui::run()
+    let result = larj_rust::ui::run();
+    let _ = larj_rust::platform::trigger::ipc_send(larj_rust::ipc::Command::PanelExiting {
+        pid: std::process::id(),
+    });
+    result
 }
 
 fn run_command(args: &[OsString]) -> Result<()> {

@@ -343,6 +343,7 @@ mod tests {
     #[test]
     fn app_requests_hide_after_external_click_while_unfocused() {
         let mut app = LarjApp::new(Settings::default());
+        app.close_on_focus_loss = false;
 
         assert!(!app.observe_window_focus(false, false));
         assert!(!app.window_focus_seen);

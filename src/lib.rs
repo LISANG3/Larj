@@ -3,6 +3,7 @@ pub mod config_import;
 pub mod desktop_entry;
 pub mod fonts;
 pub mod icons;
+pub mod ipc;
 pub mod launcher;
 pub mod layout;
 pub mod panel_state;
