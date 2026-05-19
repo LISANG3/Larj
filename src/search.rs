@@ -4,12 +4,21 @@ use crate::config::{SearchKind, SearchSettings};
 
 pub use crate::platform::search::{
     build_fd_args, build_find_args, build_plocate_args, detect_provider,
-    detect_provider_with_preference, find_in_path, search, select_provider, SearchProvider,
+    detect_provider_with_preference, find_in_path, index_state, request_index_rebuild, search,
+    select_provider, SearchProvider,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchResult {
     pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchIndexState {
+    Idle,
+    Building { started_at: String },
+    Ready { last_built_at: String },
+    Error { msg: String },
 }
 
 pub fn parse_search_output(stdout: &str, limit: usize) -> Vec<String> {

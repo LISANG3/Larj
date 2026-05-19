@@ -21,7 +21,7 @@ use crate::platform::compositor::{try_apply_live_layout, try_apply_startup_place
 use crate::platform::external_click::ExternalClickDetector;
 use crate::platform::launcher::{discover_apps, launch_app_entry, open_path};
 use crate::platform::search::{detect_provider_with_preference, search, SearchProvider};
-use crate::search::SearchResult;
+use crate::search::{index_state, request_index_rebuild, SearchIndexState, SearchResult};
 
 pub fn run() -> Result<()> {
     ensure_display_available()?;
@@ -1123,6 +1123,7 @@ impl eframe::App for LarjApp {
 impl LarjApp {
     fn render_launcher(&mut self, ui: &mut egui::Ui) {
         self.render_search_row(ui);
+        self.render_search_index_status(ui);
         ui.add_space(8.0);
         thin_separator(ui);
         ui.add_space(8.0);
@@ -1276,6 +1277,36 @@ impl LarjApp {
                         });
                     });
             });
+    }
+
+    fn render_search_index_status(&mut self, ui: &mut egui::Ui) {
+        match index_state() {
+            SearchIndexState::Idle | SearchIndexState::Ready { .. } => {}
+            SearchIndexState::Building { .. } => {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("正在建立搜索索引")
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(96, 112, 134)),
+                );
+            }
+            SearchIndexState::Error { msg } => {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("搜索索引错误：{msg}"))
+                            .size(12.0)
+                            .color(egui::Color32::from_rgb(138, 63, 53)),
+                    );
+                    if ui.button("重试").clicked() {
+                        match request_index_rebuild() {
+                            Ok(()) => self.status = "已开始重建搜索索引".to_string(),
+                            Err(err) => self.status = format!("重建索引失败：{err}"),
+                        }
+                    }
+                });
+            }
+        }
     }
 
     fn render_search_results(&mut self, ui: &mut egui::Ui) {

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 
 use crate::config::{SearchProviderPreference, SearchSettings};
-use crate::search::{backend_candidate_limit, filter_search_paths, SearchResult};
+use crate::search::{backend_candidate_limit, filter_search_paths, SearchIndexState, SearchResult};
 
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -263,6 +263,14 @@ pub fn search(
         .into_iter()
         .map(|path| SearchResult { path })
         .collect())
+}
+
+pub fn index_state() -> SearchIndexState {
+    SearchIndexState::Idle
+}
+
+pub fn request_index_rebuild() -> Result<()> {
+    Ok(())
 }
 
 fn run_provider(bin: &str, args: &[String], limit: usize) -> Result<Vec<String>> {
