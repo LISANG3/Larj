@@ -1,0 +1,27 @@
+pkgname=larj-rust
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Rust desktop launcher panel for Linux and Windows parity'
+arch=('x86_64')
+url='https://example.invalid/larj-rust'
+license=('custom')
+depends=()
+optdepends=(
+  'plocate: fast file search provider'
+  'fd: fallback file search provider'
+  'wl-clipboard: Wayland clipboard restore'
+  'wtype: Wayland auto paste'
+  'xdg-utils: open files and folders'
+)
+source=("larj-rust-${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  local srcdir_pkg="${srcdir}/larj-rust-${pkgver}-linux-x86_64"
+  install -Dm755 "${srcdir_pkg}/bin/larj-rust" "${pkgdir}/usr/bin/larj-rust"
+  install -Dm755 "${srcdir_pkg}/bin/larj-trigger" "${pkgdir}/usr/bin/larj-trigger"
+  install -Dm644 "${srcdir_pkg}/share/larj-rust/settings.default.toml" \
+    "${pkgdir}/usr/share/larj-rust/settings.default.toml"
+  install -Dm644 "${srcdir_pkg}/share/applications/larj-trigger.desktop" \
+    "${pkgdir}/usr/share/applications/larj-trigger.desktop"
+}
