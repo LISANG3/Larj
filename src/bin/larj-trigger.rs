@@ -46,7 +46,16 @@ fn run_client(command: Command) -> Result<()> {
 }
 
 fn run_daemon() -> Result<()> {
+    let settings = larj_rust::config::load_settings(&larj_rust::config::default_settings_path())
+        .unwrap_or_default();
     let state = Arc::new(Mutex::new(DaemonState::new(panel_command()?)));
+    let hotkey_state = state.clone();
+    larj_rust::platform::trigger::spawn_hotkey_listener(settings.hotkey, move || {
+        if let Ok(mut state) = hotkey_state.lock() {
+            let _ = state.handle_result(Command::Toggle);
+        }
+    })?;
+
     larj_rust::platform::trigger::ipc_listen(move |command| {
         state
             .lock()

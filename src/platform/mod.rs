@@ -1,3 +1,5 @@
+pub mod key_spec;
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(windows)]
