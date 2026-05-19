@@ -49,8 +49,15 @@ pub fn try_apply_startup_placement(settings: &Settings) {
 
     let settings = settings.clone();
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(250));
-        if let Err(err) = apply_hyprland_startup_placement(&settings) {
+        let mut last_error = None;
+        for delay in startup_placement_retry_delays() {
+            thread::sleep(delay);
+            match apply_hyprland_startup_placement(&settings) {
+                Ok(()) => return,
+                Err(err) => last_error = Some(err),
+            }
+        }
+        if let Some(err) = last_error {
             tracing::warn!("Hyprland 窗口定位增强不可用，已降级：{err}");
         }
     });
@@ -78,14 +85,20 @@ fn should_use_hyprland(settings: &Settings) -> bool {
 
 fn should_try_hyprland_placement(settings: &Settings) -> bool {
     should_use_hyprland(settings)
-        && matches!(
-            settings.window.placement,
-            WindowPlacement::Auto | WindowPlacement::Mouse
-        )
 }
 
 fn apply_hyprland_startup_placement(settings: &Settings) -> Result<()> {
-    apply_hyprland_placement(settings)
+    apply_hyprland_live_layout(settings)
+}
+
+fn startup_placement_retry_delays() -> [Duration; 5] {
+    [
+        Duration::from_millis(80),
+        Duration::from_millis(120),
+        Duration::from_millis(180),
+        Duration::from_millis(260),
+        Duration::from_millis(360),
+    ]
 }
 
 fn apply_hyprland_live_layout(settings: &Settings) -> Result<()> {

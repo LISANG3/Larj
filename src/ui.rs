@@ -33,7 +33,10 @@ pub fn run() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([dimensions.width as f32, dimensions.height as f32])
             .with_title("Larj Rust")
-            .with_app_id("larj-rust"),
+            .with_app_id("larj-rust")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_always_on_top(),
         ..Default::default()
     };
 
