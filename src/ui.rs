@@ -16,6 +16,7 @@ use crate::layout::{
     MAX_LAUNCHER_COLUMNS, MAX_LAUNCHER_ROWS, MIN_LAUNCHER_COLUMNS, MIN_LAUNCHER_ROWS,
 };
 use crate::panel_state::{app_button_id, file_result_id, PanelMode};
+use crate::platform::autostart;
 use crate::platform::clipboard::{load_history, restore_item, ClipboardItem};
 use crate::platform::compositor::{try_apply_live_layout, try_apply_startup_placement};
 use crate::platform::external_click::ExternalClickDetector;
@@ -1060,6 +1061,31 @@ impl LarjApp {
         }
     }
 
+    fn set_autostart_enabled(&mut self, enabled: bool) {
+        let previous = self.settings.autostart.enabled;
+        self.settings.autostart.enabled = enabled;
+        self.save_settings_to(&default_settings_path());
+        if self.status != "设置已保存" {
+            self.settings.autostart.enabled = previous;
+            return;
+        }
+
+        match autostart::set_enabled(enabled) {
+            Ok(()) => {
+                self.status = if enabled {
+                    "已开启开机自启".to_string()
+                } else {
+                    "已关闭开机自启".to_string()
+                };
+            }
+            Err(err) => {
+                self.settings.autostart.enabled = previous;
+                let _ = save_settings(&default_settings_path(), &self.settings);
+                self.status = format!("开机自启设置失败：{err}");
+            }
+        }
+    }
+
     fn run_search(&mut self) {
         if self.query.trim().is_empty() {
             self.mode = PanelMode::Idle;
@@ -1499,6 +1525,16 @@ impl LarjApp {
                                 .clamp_range(MIN_LAUNCHER_ROWS..=MAX_LAUNCHER_ROWS)
                                 .speed(1.0),
                         );
+                    });
+                });
+
+                ui.add_space(10.0);
+                settings_group(ui, "系统", |ui| {
+                    setting_row(ui, "开机自启", |ui| {
+                        let mut enabled = self.settings.autostart.enabled;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            self.set_autostart_enabled(enabled);
+                        }
                     });
                 });
 
