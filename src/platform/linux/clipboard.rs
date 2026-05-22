@@ -93,9 +93,7 @@ fn parse_item_kind(preview: &str) -> ClipboardItemKind {
         .trim_matches(|c| c == '[' || c == ']')
         .split_whitespace()
         .collect::<Vec<_>>();
-    let image = tokens
-        .iter()
-        .find_map(|token| image_format_mime(token).map(|(format, mime_type)| (format, mime_type)));
+    let image = tokens.iter().find_map(|token| image_format_mime(token));
     let Some((format, mime_type)) = image else {
         return ClipboardItemKind::Binary;
     };

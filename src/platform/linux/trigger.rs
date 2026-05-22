@@ -103,6 +103,7 @@ fn socket_path() -> PathBuf {
 fn lock_socket(path: &PathBuf) -> Result<File> {
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(path)

@@ -7,8 +7,10 @@ use serde::Deserialize;
 use crate::config::{CustomApp, Settings, WindowPlacement};
 
 pub fn import_from(path: &Path) -> Result<Settings> {
-    let mut settings = Settings::default();
-    settings.custom_apps = import_apps(path)?;
+    let mut settings = Settings {
+        custom_apps: import_apps(path)?,
+        ..Default::default()
+    };
     apply_old_settings(path, &mut settings)?;
     Ok(settings)
 }

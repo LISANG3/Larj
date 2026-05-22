@@ -6,6 +6,18 @@ fn hyprland_script_delegates_to_larj_trigger_toggle() {
     assert!(script.contains("toggle"));
     assert!(script.contains("target/release/larj-trigger"));
     assert!(script.contains("target/debug/larj-trigger"));
+    assert!(script.contains("-nt"));
+}
+
+#[test]
+fn hyprland_script_starts_daemon_when_ipc_is_unavailable() {
+    let script = include_str!("../scripts/larj-hypr-popup.sh");
+
+    assert!(script.contains("ensure_daemon"));
+    assert!(script.contains("wait_for_daemon"));
+    assert!(script.contains("\"$TRIGGER\""));
+    assert!(script.contains("toggle"));
+    assert!(script.contains("&"));
 }
 
 #[test]

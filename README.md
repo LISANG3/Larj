@@ -1,19 +1,20 @@
 # Larj Rust
 
-Larj Rust 是一个 Linux 桌面快捷面板，用 Rust + egui 编写。它可以作为应用启动器、文件搜索入口和剪贴板历史面板使用；在 Hyprland 下可以通过脚本按鼠标位置弹出。
+Larj Rust 是一个 Rust + egui 编写的桌面快捷面板，目标是在 Linux 和 Windows 上共用同一套核心实现。它可以作为应用启动器、文件搜索入口和剪贴板历史面板使用；在 Hyprland 下可以通过脚本按鼠标位置弹出。
 
 ## 功能
 
 - 应用面板：按配置显示常用应用，支持从系统 `.desktop` 条目添加应用。
-- 文件搜索：优先使用 `plocate`，失败时降级到 `fd`/`fdfind`，最后使用 `find`。
-- 剪贴板历史：读取 `cliphist` 历史，支持文本和截图图片预览。
-- 自动粘贴：选中剪贴板项后，用 `wl-copy` 恢复内容，并可通过 `wtype` 自动发送 `Ctrl+V`。
+- 文件搜索：Linux 优先使用 `plocate`，失败时降级到 `fd`/`fdfind`，最后使用 `find`；Windows 使用 Everything EFU 导出和本地 SQLite FTS5 索引。
+- 剪贴板历史：Linux 读取 `cliphist` 历史，支持文本和截图图片预览；Windows 端首版暂不启用剪贴板历史。
+- 自动粘贴：Linux 选中剪贴板项后，用 `wl-copy` 恢复内容，并可通过 `wtype` 自动发送 `Ctrl+V`。
 - 布局配置：不直接设置窗口宽高，而是通过启动器列数、行数计算面板尺寸。
-- Hyprland 集成：项目脚本负责浮动、定位、二次触发关闭和焦点跟随恢复。
+- Trigger daemon：`larj-trigger` 负责全局热键、IPC、面板生命周期和二次触发关闭。
+- Hyprland 集成：项目脚本负责确保 trigger daemon 运行并转发 toggle；daemon 负责浮动、定位和二次触发关闭。
 
 ## 依赖
 
-基础运行：
+Linux 基础运行：
 
 ```bash
 rustup
@@ -44,12 +45,36 @@ grim
 slurp
 ```
 
+Windows 运行：
+
+```powershell
+rustup
+everything\Everything.exe   # 可选；用于首次建立 Windows 搜索索引
+```
+
+Windows 安装包构建还需要 Inno Setup 的 `ISCC.exe` 在 `PATH` 中。
+
 ## 运行
 
-普通桌面环境可以直接运行：
+直接打开面板：
 
 ```bash
-cargo run
+cargo run --bin larj-rust
+```
+
+启动 trigger daemon：
+
+```bash
+cargo run --bin larj-trigger
+```
+
+daemon 运行后，可以用同一个二进制作为 IPC 客户端：
+
+```bash
+target/debug/larj-trigger status
+target/debug/larj-trigger toggle
+target/debug/larj-trigger hide
+target/debug/larj-trigger quit
 ```
 
 Hyprland 下推荐使用项目脚本：
@@ -60,11 +85,12 @@ Hyprland 下推荐使用项目脚本：
 
 脚本会：
 
-- 如果二次触发时面板已打开，则关闭面板。
-- 如果面板未打开，则构建缺失的 debug binary 并启动。
-- 按 `[launcher]` 的 `columns` 和 `rows` 计算窗口尺寸。
-- 使用 Hyprland window rules 让窗口以浮动面板方式出现。
-- 根据 `[window].placement` 决定居中或跟随鼠标。
+- 优先使用 release `larj-trigger`，不存在时退回 debug `larj-trigger`。
+- 如果 daemon 未运行，则先后台启动 daemon 并等待 IPC 可用。
+- 把 `toggle` 发送给 daemon；二次触发时由 daemon 关闭面板。
+- daemon 按 `[launcher]` 的 `columns` 和 `rows` 计算窗口尺寸，并根据 `[window].placement` 决定居中或跟随鼠标。
+
+Linux X11 下，daemon 会按 `[hotkey]` 注册全局热键。Linux Wayland 下不抓全局热键，需要桌面环境绑定命令转发到 daemon。Windows 下，daemon 使用低层键鼠 hook 监听 `xbutton2`、`ctrl+space` 等配置项。
 
 ## Hyprland 绑定
 
@@ -87,6 +113,17 @@ hyprctl reload
 ```
 
 本项目不会自动改 Hyprland 配置。
+
+## Windows
+
+Windows 端使用同一份 `config/settings.toml`：
+
+- 文件搜索：`everything/Everything.exe -create-filelist` 导出 EFU，导入 `config/search_index.sqlite` 后查询。
+- 应用启动：通过 `ShellExecuteW` 打开 exe、文件或文件夹。
+- Trigger：`larj-trigger.exe` 使用命名管道 `\\.\pipe\larj-trigger` 接收 `toggle/status/hide/quit`，并使用低层键鼠 hook 处理热键。
+- 开机自启：写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LarjTrigger`。
+
+Windows 剪贴板历史首版未启用，面板中的剪贴板入口会显示不可用状态。
 
 ## 剪贴板
 
@@ -136,6 +173,14 @@ enabled = true
 max_items = 30
 auto_paste = true
 
+[hotkey]
+trigger_key = "xbutton2"
+fallback_keys = ["ctrl+space"]
+enabled = true
+
+[autostart]
+enabled = false
+
 [search]
 max_results = 50
 provider_preference = "auto"      # auto | plocate | fd
@@ -165,6 +210,12 @@ is_folder = true
 
 `exec` 可以是命令，也可以是文件夹路径。`icon` 可以是图标主题名称，也可以是绝对路径。
 
+导入旧 Windows Python 配置：
+
+```bash
+cargo run --bin larj-rust -- import --from /path/to/old/Larj/config
+```
+
 ## 本地验证
 
 构建：
@@ -191,14 +242,19 @@ cargo fmt -- --check
 bash -n scripts/larj-hypr-popup.sh
 ```
 
+Lint：
+
+```bash
+cargo clippy --all-targets -- -D warnings
+```
+
 ## 排查
 
 窗口没有出现：
 
 ```bash
-tail -n 80 logs/larj-hypr-popup.log
-tail -n 80 logs/larj-rust.stderr.log
 tail -n 80 logs/larj-rust.log
+target/debug/larj-trigger status
 ```
 
 截图不出现在剪贴板历史：

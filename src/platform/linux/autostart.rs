@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -50,7 +50,7 @@ fn trigger_exec_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("larj-trigger"))
 }
 
-fn desktop_entry_content(exec: &PathBuf) -> String {
+fn desktop_entry_content(exec: &Path) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=Larj Trigger\nExec={}\nHidden=false\nX-GNOME-Autostart-enabled=true\n",
         exec.display()

@@ -1,5 +1,5 @@
 [window]
-placement = "center"
+placement = "mouse"
 compositor_integration = "auto"
 
 [search]

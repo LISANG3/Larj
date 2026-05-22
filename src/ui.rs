@@ -1,4 +1,11 @@
-use std::{collections::HashMap, env, path::Path};
+#![allow(clippy::items_after_test_module)]
+
+use std::{
+    collections::HashMap,
+    env,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use anyhow::{bail, Result};
 use eframe::egui;
@@ -18,7 +25,10 @@ use crate::layout::{
 use crate::panel_state::{app_button_id, file_result_id, PanelMode};
 use crate::platform::autostart;
 use crate::platform::clipboard::{load_history, restore_item, ClipboardItem};
-use crate::platform::compositor::{try_apply_live_layout, try_apply_startup_placement};
+use crate::platform::compositor::{
+    panel_is_active_window, read_startup_cursor_pos, try_apply_live_layout,
+    try_apply_startup_placement, CursorPos,
+};
 use crate::platform::external_click::ExternalClickDetector;
 use crate::platform::launcher::{discover_apps, open_path};
 use crate::platform::search::{detect_provider_with_preference, search, SearchProvider};
@@ -26,8 +36,10 @@ use crate::search::{index_state, request_index_rebuild, SearchIndexState, Search
 
 pub fn run() -> Result<()> {
     ensure_display_available()?;
+    configure_winit_backend_for_hyprland();
 
     let settings = load_settings(&default_settings_path())?;
+    let startup_cursor = read_startup_cursor_pos();
     let dimensions = launcher_window_dimensions(&settings.launcher);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -45,7 +57,7 @@ pub fn run() -> Result<()> {
         options,
         Box::new(move |cc| {
             install_cjk_font(&cc.egui_ctx);
-            Box::new(LarjApp::new(settings))
+            Box::new(LarjApp::with_startup_cursor(settings, startup_cursor))
         }),
     )
     .map_err(|err| anyhow::anyhow!(err.to_string()))
@@ -67,6 +79,33 @@ fn display_env_available(
         || display.is_some_and(|value| !value.is_empty())
 }
 
+fn configure_winit_backend_for_hyprland() {
+    if should_prefer_x11_backend_for_hyprland(
+        env::var_os("WINIT_UNIX_BACKEND"),
+        env::var_os("XDG_CURRENT_DESKTOP"),
+        env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
+        env::var_os("DISPLAY"),
+    ) {
+        env::set_var("WINIT_UNIX_BACKEND", "x11");
+    }
+}
+
+fn should_prefer_x11_backend_for_hyprland(
+    existing_backend: Option<std::ffi::OsString>,
+    current_desktop: Option<std::ffi::OsString>,
+    hyprland_signature: Option<std::ffi::OsString>,
+    display: Option<std::ffi::OsString>,
+) -> bool {
+    let backend_unset = existing_backend.is_none_or(|value| value.is_empty());
+    let x11_available = display.is_some_and(|value| !value.is_empty());
+    let hyprland_session = hyprland_signature.is_some_and(|value| !value.is_empty())
+        || current_desktop
+            .and_then(|value| value.into_string().ok())
+            .is_some_and(|value| value.split(':').any(|item| item == "Hyprland"));
+
+    backend_unset && x11_available && hyprland_session
+}
+
 fn should_hide_on_escape(escape_pressed: bool) -> bool {
     escape_pressed
 }
@@ -80,12 +119,16 @@ fn should_hide_on_external_click(
     currently_focused: bool,
     close_on_focus_loss: bool,
     external_mouse_down: bool,
+    focus_loss_armed: bool,
 ) -> bool {
-    had_focus && !currently_focused && (close_on_focus_loss || external_mouse_down)
+    focus_loss_armed
+        && had_focus
+        && !currently_focused
+        && (close_on_focus_loss || external_mouse_down)
 }
 
 fn close_on_focus_loss_enabled(value: Option<std::ffi::OsString>) -> bool {
-    value.is_some_and(|value| value == "1" || value == "true")
+    !value.is_some_and(|value| value == "0" || value == "false")
 }
 
 fn startup_placement_enabled(skip_value: Option<std::ffi::OsString>) -> bool {
@@ -204,6 +247,8 @@ enum AppEditorMode {
     Existing(usize),
 }
 
+const FOCUS_LOSS_STARTUP_GRACE: Duration = Duration::from_millis(1000);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppEditor {
     mode: AppEditorMode,
@@ -225,7 +270,9 @@ pub struct LarjApp {
     status: String,
     mode: PanelMode,
     placement_applied: bool,
+    startup_cursor: Option<CursorPos>,
     window_focus_seen: bool,
+    focus_loss_armed_at: Instant,
     external_click_detector: ExternalClickDetector,
     close_on_focus_loss: bool,
     view: AppView,
@@ -265,6 +312,38 @@ mod tests {
     }
 
     #[test]
+    fn hyprland_prefers_x11_backend_when_backend_is_unset() {
+        assert!(should_prefer_x11_backend_for_hyprland(
+            None,
+            Some(OsString::from("Hyprland")),
+            None,
+            Some(OsString::from(":1")),
+        ));
+        assert!(should_prefer_x11_backend_for_hyprland(
+            None,
+            None,
+            Some(OsString::from("instance")),
+            Some(OsString::from(":1")),
+        ));
+    }
+
+    #[test]
+    fn hyprland_backend_preference_respects_existing_or_missing_x11() {
+        assert!(!should_prefer_x11_backend_for_hyprland(
+            Some(OsString::from("wayland")),
+            Some(OsString::from("Hyprland")),
+            None,
+            Some(OsString::from(":1")),
+        ));
+        assert!(!should_prefer_x11_backend_for_hyprland(
+            None,
+            Some(OsString::from("Hyprland")),
+            None,
+            None,
+        ));
+    }
+
+    #[test]
     fn escape_requests_window_hide() {
         assert!(should_hide_on_escape(true));
         assert!(!should_hide_on_escape(false));
@@ -280,24 +359,54 @@ mod tests {
 
     #[test]
     fn focus_loss_without_external_click_does_not_hide_panel() {
-        assert!(!should_hide_on_external_click(false, false, false, false));
-        assert!(!should_hide_on_external_click(false, true, false, false));
-        assert!(!should_hide_on_external_click(true, true, false, false));
-        assert!(!should_hide_on_external_click(true, false, false, false));
-        assert!(should_hide_on_external_click(true, false, false, true));
+        assert!(!should_hide_on_external_click(
+            false, false, false, false, true
+        ));
+        assert!(!should_hide_on_external_click(
+            false, true, false, false, true
+        ));
+        assert!(!should_hide_on_external_click(
+            true, true, false, false, true
+        ));
+        assert!(!should_hide_on_external_click(
+            true, false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn startup_mouse_state_before_first_focus_does_not_hide_panel() {
+        assert!(!should_hide_on_external_click(
+            false, false, false, true, true
+        ));
+        assert!(should_hide_on_external_click(
+            true, false, false, true, true
+        ));
+    }
+
+    #[test]
+    fn startup_focus_jitter_does_not_hide_panel_before_guard_is_armed() {
+        assert!(!should_hide_on_external_click(
+            true, false, true, false, false
+        ));
+        assert!(should_hide_on_external_click(
+            true, false, true, false, true
+        ));
     }
 
     #[test]
     fn focus_loss_guard_allows_hypr_click_to_close_panel() {
-        assert!(should_hide_on_external_click(true, false, true, false));
+        assert!(should_hide_on_external_click(
+            true, false, true, false, true
+        ));
     }
 
     #[test]
-    fn close_on_focus_loss_env_accepts_enabled_values() {
+    fn close_on_focus_loss_env_defaults_on_and_accepts_disabled_values() {
+        assert!(close_on_focus_loss_enabled(None));
         assert!(close_on_focus_loss_enabled(Some(OsString::from("1"))));
         assert!(close_on_focus_loss_enabled(Some(OsString::from("true"))));
-        assert!(!close_on_focus_loss_enabled(None));
         assert!(!close_on_focus_loss_enabled(Some(OsString::from("0"))));
+        assert!(!close_on_focus_loss_enabled(Some(OsString::from("false"))));
     }
 
     #[test]
@@ -350,12 +459,12 @@ mod tests {
         let mut app = LarjApp::new(Settings::default());
         app.close_on_focus_loss = false;
 
-        assert!(!app.observe_window_focus(false, false));
+        assert!(!app.observe_window_focus(false, false, true));
         assert!(!app.window_focus_seen);
-        assert!(!app.observe_window_focus(true, false));
+        assert!(!app.observe_window_focus(true, false, true));
         assert!(app.window_focus_seen);
-        assert!(!app.observe_window_focus(false, false));
-        assert!(app.observe_window_focus(false, true));
+        assert!(!app.observe_window_focus(false, false, true));
+        assert!(app.observe_window_focus(false, true, true));
     }
 
     #[test]
@@ -363,8 +472,18 @@ mod tests {
         let mut app = LarjApp::new(Settings::default());
         app.close_on_focus_loss = true;
 
-        assert!(!app.observe_window_focus(true, false));
-        assert!(app.observe_window_focus(false, false));
+        assert!(!app.observe_window_focus(true, false, true));
+        assert!(app.observe_window_focus(false, false, true));
+    }
+
+    #[test]
+    fn app_ignores_focus_loss_until_startup_guard_is_armed() {
+        let mut app = LarjApp::new(Settings::default());
+        app.close_on_focus_loss = true;
+
+        assert!(!app.observe_window_focus(true, false, false));
+        assert!(!app.observe_window_focus(false, false, false));
+        assert!(app.observe_window_focus(false, false, true));
     }
 
     #[test]
@@ -779,6 +898,10 @@ mod tests {
 
 impl LarjApp {
     pub fn new(settings: Settings) -> Self {
+        Self::with_startup_cursor(settings, None)
+    }
+
+    fn with_startup_cursor(settings: Settings, startup_cursor: Option<CursorPos>) -> Self {
         let provider = detect_provider_with_preference(settings.search.provider_preference);
         let discovered = discover_apps().unwrap_or_default();
         let apps = configured_apps(&discovered, &settings.custom_apps);
@@ -797,7 +920,9 @@ impl LarjApp {
             status: "就绪".to_string(),
             mode: PanelMode::Idle,
             placement_applied: false,
+            startup_cursor,
             window_focus_seen: false,
+            focus_loss_armed_at: Instant::now() + FOCUS_LOSS_STARTUP_GRACE,
             external_click_detector: ExternalClickDetector::default(),
             close_on_focus_loss: close_on_focus_loss_enabled(env::var_os(
                 "LARJ_CLOSE_ON_FOCUS_LOSS",
@@ -820,17 +945,27 @@ impl LarjApp {
         self.desktop_suggestions = addable_desktop_apps(&discovered, &self.settings.custom_apps);
     }
 
-    fn observe_window_focus(&mut self, currently_focused: bool, external_mouse_down: bool) -> bool {
+    fn observe_window_focus(
+        &mut self,
+        currently_focused: bool,
+        external_mouse_down: bool,
+        focus_loss_armed: bool,
+    ) -> bool {
         let should_hide = should_hide_on_external_click(
             self.window_focus_seen,
             currently_focused,
             self.close_on_focus_loss,
             external_mouse_down,
+            focus_loss_armed,
         );
         if currently_focused {
             self.window_focus_seen = true;
         }
         should_hide
+    }
+
+    fn panel_has_focus(&self, egui_focused: bool) -> bool {
+        egui_focused || self.close_on_focus_loss && panel_is_active_window()
     }
 
     fn open_new_app_editor(&mut self) {
@@ -1123,15 +1258,16 @@ impl LarjApp {
 
 impl eframe::App for LarjApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let currently_focused = ctx.input(|input| input.focused);
+        let currently_focused = self.panel_has_focus(ctx.input(|input| input.focused));
         let external_mouse_down =
             !currently_focused && self.external_click_detector.mouse_button_down();
-        if self.observe_window_focus(currently_focused, external_mouse_down) {
+        let focus_loss_armed = Instant::now() >= self.focus_loss_armed_at;
+        if self.observe_window_focus(currently_focused, external_mouse_down, focus_loss_armed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         if self.window_focus_seen && !currently_focused {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
 
         if should_hide_on_escape(ctx.input(|input| input.key_pressed(egui::Key::Escape))) {
@@ -1141,8 +1277,9 @@ impl eframe::App for LarjApp {
 
         if !self.placement_applied {
             if startup_placement_enabled(env::var_os("LARJ_SKIP_STARTUP_PLACEMENT")) {
-                try_apply_startup_placement(&self.settings);
+                try_apply_startup_placement(&self.settings, self.startup_cursor);
             }
+            self.startup_cursor = None;
             self.placement_applied = true;
         }
 

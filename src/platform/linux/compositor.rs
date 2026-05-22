@@ -22,6 +22,14 @@ pub struct MonitorGeometry {
     pub height: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct ActiveWindow {
+    class: Option<String>,
+    #[serde(rename = "initialClass")]
+    initial_class: Option<String>,
+    title: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowPosition {
     pub x: i32,
@@ -42,7 +50,34 @@ pub fn parse_monitors(raw: &str) -> Result<Vec<MonitorGeometry>> {
     serde_json::from_str(raw).context("解析 Hyprland 显示器列表")
 }
 
-pub fn try_apply_startup_placement(settings: &Settings) {
+pub fn parse_active_window_is_panel(raw: &str) -> Result<bool> {
+    let window: ActiveWindow = serde_json::from_str(raw).context("解析 Hyprland 活动窗口")?;
+    Ok(is_panel_window_id(window.class.as_deref())
+        || is_panel_window_id(window.initial_class.as_deref())
+        || window.title.as_deref() == Some("Larj Rust"))
+}
+
+pub fn panel_is_active_window() -> bool {
+    let Ok(output) = Command::new("hyprctl")
+        .args(["activewindow", "-j"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(raw) = String::from_utf8(output.stdout) else {
+        return false;
+    };
+    parse_active_window_is_panel(&raw).unwrap_or(false)
+}
+
+pub fn read_startup_cursor_pos() -> Option<CursorPos> {
+    read_hyprland_cursor_pos().ok()
+}
+
+pub fn try_apply_startup_placement(settings: &Settings, startup_cursor: Option<CursorPos>) {
     if !should_try_hyprland_placement(settings) {
         return;
     }
@@ -52,7 +87,7 @@ pub fn try_apply_startup_placement(settings: &Settings) {
         let mut last_error = None;
         for delay in startup_placement_retry_delays() {
             thread::sleep(delay);
-            match apply_hyprland_startup_placement(&settings) {
+            match apply_hyprland_startup_placement(&settings, startup_cursor) {
                 Ok(()) => return,
                 Err(err) => last_error = Some(err),
             }
@@ -87,8 +122,22 @@ fn should_try_hyprland_placement(settings: &Settings) -> bool {
     should_use_hyprland(settings)
 }
 
-fn apply_hyprland_startup_placement(settings: &Settings) -> Result<()> {
-    apply_hyprland_live_layout(settings)
+fn is_panel_window_id(value: Option<&str>) -> bool {
+    value == Some("larj-rust")
+}
+
+fn apply_hyprland_startup_placement(
+    settings: &Settings,
+    startup_cursor: Option<CursorPos>,
+) -> Result<()> {
+    if matches!(
+        settings.window.placement,
+        WindowPlacement::Auto | WindowPlacement::Mouse
+    ) {
+        apply_hyprland_placement(settings, startup_cursor)
+    } else {
+        apply_hyprland_live_layout(settings)
+    }
 }
 
 fn startup_placement_retry_delays() -> [Duration; 5] {
@@ -106,7 +155,7 @@ fn apply_hyprland_live_layout(settings: &Settings) -> Result<()> {
         settings.window.placement,
         WindowPlacement::Auto | WindowPlacement::Mouse
     ) {
-        apply_hyprland_placement(settings)
+        apply_hyprland_placement(settings, None)
     } else {
         if !hyprctl_available()? {
             return Ok(());
@@ -121,19 +170,15 @@ fn apply_hyprland_live_layout(settings: &Settings) -> Result<()> {
     }
 }
 
-fn apply_hyprland_placement(settings: &Settings) -> Result<()> {
+fn apply_hyprland_placement(settings: &Settings, cursor_override: Option<CursorPos>) -> Result<()> {
     if !hyprctl_available()? {
         return Ok(());
     }
 
-    let cursor_raw = String::from_utf8(
-        Command::new("hyprctl")
-            .args(["cursorpos", "-j"])
-            .output()
-            .context("读取 Hyprland 鼠标位置")?
-            .stdout,
-    )
-    .context("Hyprland 鼠标位置不是 UTF-8")?;
+    let cursor = match cursor_override {
+        Some(cursor) => cursor,
+        None => read_hyprland_cursor_pos()?,
+    };
     let monitors_raw = String::from_utf8(
         Command::new("hyprctl")
             .args(["monitors", "-j"])
@@ -142,7 +187,6 @@ fn apply_hyprland_placement(settings: &Settings) -> Result<()> {
             .stdout,
     )
     .context("Hyprland 显示器列表不是 UTF-8")?;
-    let cursor = parse_cursor_pos(&cursor_raw)?;
     let monitors = parse_monitors(&monitors_raw)?;
     let dimensions = launcher_window_dimensions(&settings.launcher);
     let position = target_position(
@@ -155,13 +199,25 @@ fn apply_hyprland_placement(settings: &Settings) -> Result<()> {
 
     // Hyprland rules are best-effort. The UI must remain usable if these
     // commands are ignored because the window is not mapped yet.
-    for dispatch in settings_placement_dispatches(settings, position) {
+    for dispatch in settings_placement_dispatches(settings, position, cursor) {
         let _ = Command::new("hyprctl")
             .args(["dispatch", dispatch.action, &dispatch.arg])
             .output();
     }
 
     Ok(())
+}
+
+fn read_hyprland_cursor_pos() -> Result<CursorPos> {
+    let cursor_raw = String::from_utf8(
+        Command::new("hyprctl")
+            .args(["cursorpos", "-j"])
+            .output()
+            .context("读取 Hyprland 鼠标位置")?
+            .stdout,
+    )
+    .context("Hyprland 鼠标位置不是 UTF-8")?;
+    parse_cursor_pos(&cursor_raw)
 }
 
 fn hyprctl_available() -> Result<bool> {
@@ -193,11 +249,13 @@ pub fn settings_resize_dispatches(settings: &Settings) -> Vec<HyprlandDispatch> 
 pub fn settings_placement_dispatches(
     settings: &Settings,
     position: WindowPosition,
+    cursor: CursorPos,
 ) -> Vec<HyprlandDispatch> {
     let dimensions = launcher_window_dimensions(&settings.launcher);
-    placement_dispatches(
+    placement_dispatches_with_cursor_restore(
         "class:larj-rust",
         position,
+        cursor,
         dimensions.width,
         dimensions.height,
     )
@@ -209,11 +267,32 @@ pub fn placement_dispatches(
     width: u32,
     height: u32,
 ) -> Vec<HyprlandDispatch> {
+    placement_dispatches_without_cursor_restore(selector, position, width, height)
+}
+
+pub fn placement_dispatches_with_cursor_restore(
+    selector: &str,
+    position: WindowPosition,
+    cursor: CursorPos,
+    width: u32,
+    height: u32,
+) -> Vec<HyprlandDispatch> {
+    let mut dispatches =
+        placement_dispatches_without_cursor_restore(selector, position, width, height);
+    dispatches.push(HyprlandDispatch {
+        action: "movecursor",
+        arg: format!("{} {}", cursor.x, cursor.y),
+    });
+    dispatches
+}
+
+fn placement_dispatches_without_cursor_restore(
+    selector: &str,
+    position: WindowPosition,
+    width: u32,
+    height: u32,
+) -> Vec<HyprlandDispatch> {
     vec![
-        HyprlandDispatch {
-            action: "focuswindow",
-            arg: selector.to_string(),
-        },
         HyprlandDispatch {
             action: "setfloating",
             arg: selector.to_string(),
@@ -246,7 +325,7 @@ pub fn target_position(
         .or_else(|| monitors.first())?;
 
     let margin = 18;
-    let preferred_x = cursor.x + margin;
+    let preferred_x = cursor.x - margin;
     let preferred_y = cursor.y - window_height / 2;
     let min_x = monitor.x + margin;
     let min_y = monitor.y + margin;
@@ -279,6 +358,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_active_window_as_panel_by_class_or_title() {
+        assert!(parse_active_window_is_panel(
+            r#"{"class":"larj-rust","initialClass":"larj-rust","title":"Larj Rust"}"#
+        )
+        .unwrap());
+        assert!(parse_active_window_is_panel(
+            r#"{"class":"dev.larj.Panel","initialClass":"app","title":"Larj Rust"}"#
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn parses_active_window_as_external_window() {
+        assert!(!parse_active_window_is_panel(
+            r#"{"class":"kitty","initialClass":"kitty","title":"Larj-rust"}"#
+        )
+        .unwrap());
+    }
+
+    #[test]
     fn places_window_near_cursor_within_current_monitor() {
         let cursor = CursorPos { x: 2366, y: 842 };
         let monitors = vec![MonitorGeometry {
@@ -297,6 +396,24 @@ mod tests {
     }
 
     #[test]
+    fn mouse_placement_keeps_cursor_inside_window_when_space_allows() {
+        let cursor = CursorPos { x: 1200, y: 620 };
+        let monitors = vec![MonitorGeometry {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }];
+
+        let position = target_position(cursor, &monitors, 326, 402).unwrap();
+
+        assert!(cursor.x >= position.x);
+        assert!(cursor.x < position.x + 326);
+        assert!(cursor.y >= position.y);
+        assert!(cursor.y < position.y + 402);
+    }
+
+    #[test]
     fn placement_dispatches_set_floating_instead_of_toggling() {
         let dispatches =
             placement_dispatches("class:larj-rust", WindowPosition { x: 20, y: 30 }, 600, 400);
@@ -308,12 +425,32 @@ mod tests {
     }
 
     #[test]
+    fn placement_dispatches_restore_cursor_without_focusing_window() {
+        let dispatches = placement_dispatches_with_cursor_restore(
+            "class:larj-rust",
+            WindowPosition { x: 20, y: 30 },
+            CursorPos { x: 1200, y: 800 },
+            600,
+            400,
+        );
+
+        assert!(!dispatches.iter().any(|item| item.action == "focuswindow"));
+        let restore = dispatches.last().unwrap();
+        assert_eq!(restore.action, "movecursor");
+        assert_eq!(restore.arg, "1200 800");
+    }
+
+    #[test]
     fn settings_placement_dispatches_use_launcher_layout_dimensions() {
         let mut settings = Settings::default();
         settings.launcher.columns = 3;
         settings.launcher.rows = 2;
 
-        let dispatches = settings_placement_dispatches(&settings, WindowPosition { x: 20, y: 30 });
+        let dispatches = settings_placement_dispatches(
+            &settings,
+            WindowPosition { x: 20, y: 30 },
+            CursorPos { x: 1200, y: 800 },
+        );
 
         assert!(dispatches.iter().any(|item| {
             item.action == "resizewindowpixel" && item.arg == "exact 326 238,class:larj-rust"
