@@ -86,6 +86,7 @@ Hyprland 下推荐使用项目脚本：
 脚本会：
 
 - 优先使用 release `larj-trigger`，不存在时退回 debug `larj-trigger`。
+- 在项目目录中启动 daemon，确保读取同一份 `config/settings.toml`。
 - 如果 daemon 未运行，则先后台启动 daemon 并等待 IPC 可用。
 - 把 `toggle` 发送给 daemon；二次触发时由 daemon 关闭面板。
 - daemon 按 `[launcher]` 的 `columns` 和 `rows` 计算窗口尺寸，并根据 `[window].placement` 决定居中或跟随鼠标。
@@ -111,6 +112,8 @@ bind = SUPER, SPACE, exec, /home/lis/Larj/Larj-rust/scripts/larj-hypr-popup.sh
 ```bash
 hyprctl reload
 ```
+
+不要再额外添加 `exec-once = .../target/release/larj-trigger &`。脚本会自动启动 daemon，直接固定 release 路径容易继续运行旧版本或从错误目录读取配置。
 
 本项目不会自动改 Hyprland 配置。
 

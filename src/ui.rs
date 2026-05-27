@@ -1,9 +1,11 @@
 #![allow(clippy::items_after_test_module)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     path::Path,
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -24,7 +26,10 @@ use crate::layout::{
 };
 use crate::panel_state::{app_button_id, file_result_id, PanelMode};
 use crate::platform::autostart;
-use crate::platform::clipboard::{load_history, restore_item, ClipboardItem};
+use crate::platform::clipboard::{
+    load_history_list, load_image_preview, restore_item, ClipboardImagePreview, ClipboardItem,
+    ClipboardItemKind,
+};
 use crate::platform::compositor::{
     panel_is_active_window, read_startup_cursor_pos, try_apply_live_layout,
     try_apply_startup_placement, CursorPos,
@@ -39,7 +44,10 @@ pub fn run() -> Result<()> {
     configure_winit_backend_for_hyprland();
 
     let settings = load_settings(&default_settings_path())?;
-    let startup_cursor = read_startup_cursor_pos();
+    let startup_cursor = startup_cursor_for_launch(
+        env::var_os("LARJ_SKIP_STARTUP_PLACEMENT"),
+        read_startup_cursor_pos,
+    );
     let dimensions = launcher_window_dimensions(&settings.launcher);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -133,6 +141,17 @@ fn close_on_focus_loss_enabled(value: Option<std::ffi::OsString>) -> bool {
 
 fn startup_placement_enabled(skip_value: Option<std::ffi::OsString>) -> bool {
     !skip_value.is_some_and(|value| value == "1" || value == "true")
+}
+
+fn startup_cursor_for_launch(
+    skip_value: Option<std::ffi::OsString>,
+    read_cursor: impl FnOnce() -> Option<CursorPos>,
+) -> Option<CursorPos> {
+    if startup_placement_enabled(skip_value) {
+        read_cursor()
+    } else {
+        None
+    }
 }
 
 fn panel_background_fill() -> egui::Color32 {
@@ -248,6 +267,7 @@ enum AppEditorMode {
 }
 
 const FOCUS_LOSS_STARTUP_GRACE: Duration = Duration::from_millis(1000);
+const CLIPBOARD_TEXTURE_CACHE_LIMIT: usize = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppEditor {
@@ -258,6 +278,24 @@ struct AppEditor {
     args: String,
     is_folder: bool,
     prefer_activate_existing: bool,
+}
+
+#[derive(Debug)]
+struct SearchJobMessage {
+    id: u64,
+    query: String,
+    result: std::result::Result<Vec<SearchResult>, String>,
+}
+
+#[derive(Debug)]
+struct ClipboardListMessage {
+    result: std::result::Result<Vec<ClipboardItem>, String>,
+}
+
+#[derive(Debug)]
+struct ClipboardPreviewMessage {
+    raw_line: String,
+    result: std::result::Result<Option<ClipboardImagePreview>, String>,
 }
 
 pub struct LarjApp {
@@ -284,6 +322,16 @@ pub struct LarjApp {
     desktop_suggestions: Vec<crate::desktop_entry::DesktopEntry>,
     clipboard_items: Vec<ClipboardItem>,
     clipboard_texture_cache: HashMap<String, egui::TextureHandle>,
+    next_search_id: u64,
+    pending_search_id: Option<u64>,
+    search_tx: mpsc::Sender<SearchJobMessage>,
+    search_rx: mpsc::Receiver<SearchJobMessage>,
+    clipboard_list_tx: mpsc::Sender<ClipboardListMessage>,
+    clipboard_list_rx: mpsc::Receiver<ClipboardListMessage>,
+    clipboard_preview_tx: mpsc::Sender<ClipboardPreviewMessage>,
+    clipboard_preview_rx: mpsc::Receiver<ClipboardPreviewMessage>,
+    pending_clipboard_list: bool,
+    pending_clipboard_previews: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -414,6 +462,26 @@ mod tests {
         assert!(!startup_placement_enabled(Some(OsString::from("1"))));
         assert!(!startup_placement_enabled(Some(OsString::from("true"))));
         assert!(startup_placement_enabled(None));
+    }
+
+    #[test]
+    fn skipped_startup_placement_does_not_read_cursor() {
+        let mut read = false;
+
+        let cursor = startup_cursor_for_launch(Some(OsString::from("1")), || {
+            read = true;
+            Some(CursorPos { x: 100, y: 200 })
+        });
+
+        assert_eq!(cursor, None);
+        assert!(!read);
+    }
+
+    #[test]
+    fn startup_placement_reads_cursor_when_enabled() {
+        let cursor = startup_cursor_for_launch(None, || Some(CursorPos { x: 100, y: 200 }));
+
+        assert_eq!(cursor, Some(CursorPos { x: 100, y: 200 }));
     }
 
     #[test]
@@ -894,6 +962,72 @@ mod tests {
 
         assert_eq!(loaded.size, [8, 8]);
     }
+
+    #[test]
+    fn stale_search_response_does_not_replace_current_results() {
+        let mut app = LarjApp::new(Settings::default());
+        app.query = "new".to_string();
+        app.pending_search_id = Some(2);
+        app.results = vec![SearchResult {
+            path: "/tmp/current".to_string(),
+        }];
+
+        assert!(!app.apply_search_message(SearchJobMessage {
+            id: 1,
+            query: "old".to_string(),
+            result: Ok(vec![SearchResult {
+                path: "/tmp/stale".to_string(),
+            }]),
+        }));
+
+        assert_eq!(app.results[0].path, "/tmp/current");
+    }
+
+    #[test]
+    fn search_response_for_changed_input_is_ignored() {
+        let mut app = LarjApp::new(Settings::default());
+        app.query = "changed".to_string();
+        app.pending_search_id = Some(1);
+
+        assert!(!app.apply_search_message(SearchJobMessage {
+            id: 1,
+            query: "submitted".to_string(),
+            result: Ok(vec![SearchResult {
+                path: "/tmp/submitted".to_string(),
+            }]),
+        }));
+
+        assert!(app.results.is_empty());
+    }
+
+    #[test]
+    fn clipboard_texture_cache_capacity_tracks_current_history_limit() {
+        let keys = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+
+        assert_eq!(clipboard_texture_cache_capacity(2, &keys), 2);
+        assert_eq!(clipboard_texture_cache_capacity(50, &keys), 3);
+    }
+
+    #[test]
+    fn icon_cache_prune_keeps_only_icons_still_used_by_apps() {
+        let mut cache = IconCache::default();
+        cache.textures.insert("keep".to_string(), None);
+        cache.textures.insert("drop".to_string(), None);
+        let apps = vec![AppEntry {
+            name: "Keep".to_string(),
+            exec: "keep".to_string(),
+            icon: Some("keep".to_string()),
+            args: None,
+            is_folder: false,
+            prefer_activate_existing: false,
+            custom_index: None,
+        }];
+
+        cache.prune_for_apps(&apps, true);
+
+        assert!(cache.textures.contains_key("keep"));
+        assert!(!cache.textures.contains_key("drop"));
+    }
 }
 
 impl LarjApp {
@@ -910,6 +1044,9 @@ impl LarjApp {
         let search_exclude_dirs = search_list_text(&settings.search.exclude_dirs);
         let search_include_extensions = search_list_text(&settings.search.include_extensions);
         let search_exclude_extensions = search_list_text(&settings.search.exclude_extensions);
+        let (search_tx, search_rx) = mpsc::channel();
+        let (clipboard_list_tx, clipboard_list_rx) = mpsc::channel();
+        let (clipboard_preview_tx, clipboard_preview_rx) = mpsc::channel();
         Self {
             settings,
             provider,
@@ -936,6 +1073,16 @@ impl LarjApp {
             desktop_suggestions,
             clipboard_items: Vec::new(),
             clipboard_texture_cache: HashMap::new(),
+            next_search_id: 1,
+            pending_search_id: None,
+            search_tx,
+            search_rx,
+            clipboard_list_tx,
+            clipboard_list_rx,
+            clipboard_preview_tx,
+            clipboard_preview_rx,
+            pending_clipboard_list: false,
+            pending_clipboard_previews: HashSet::new(),
         }
     }
 
@@ -943,6 +1090,8 @@ impl LarjApp {
         let discovered = discover_apps().unwrap_or_default();
         self.apps = configured_apps(&discovered, &self.settings.custom_apps);
         self.desktop_suggestions = addable_desktop_apps(&discovered, &self.settings.custom_apps);
+        self.icon_cache
+            .prune_for_apps(&self.apps, self.settings.clipboard.enabled);
     }
 
     fn observe_window_focus(
@@ -1126,24 +1275,25 @@ impl LarjApp {
         self.apps.len() + 1 + usize::from(self.settings.clipboard.enabled)
     }
 
-    fn open_clipboard(&mut self) {
+    fn open_clipboard(&mut self, ctx: &egui::Context) {
         if !self.settings.clipboard.enabled {
             self.status = "剪贴板未启用".to_string();
             return;
         }
-        match load_history(self.settings.clipboard.max_items) {
-            Ok(items) => {
-                self.clipboard_items = items;
-                self.clipboard_texture_cache.clear();
-                self.view = AppView::Clipboard;
-                self.status = "剪贴板".to_string();
-            }
-            Err(err) => {
-                self.clipboard_items.clear();
-                self.clipboard_texture_cache.clear();
-                self.status = format!("剪贴板不可用：{err}");
-            }
-        }
+        let max_items = self.settings.clipboard.max_items;
+        let tx = self.clipboard_list_tx.clone();
+        let ctx = ctx.clone();
+        self.pending_clipboard_list = true;
+        self.pending_clipboard_previews.clear();
+        self.clipboard_items.clear();
+        self.clipboard_texture_cache.clear();
+        self.view = AppView::Clipboard;
+        self.status = "正在读取剪贴板".to_string();
+        thread::spawn(move || {
+            let result = load_history_list(max_items).map_err(|err| err.to_string());
+            let _ = tx.send(ClipboardListMessage { result });
+            ctx.request_repaint();
+        });
     }
 
     fn select_clipboard_item(&mut self, index: usize) -> bool {
@@ -1224,32 +1374,137 @@ impl LarjApp {
         }
     }
 
-    fn run_search(&mut self) {
+    fn run_search(&mut self, ctx: &egui::Context) {
         if self.query.trim().is_empty() {
             self.mode = PanelMode::Idle;
             self.results.clear();
+            self.pending_search_id = None;
             self.status = "就绪".to_string();
             return;
         }
 
+        let query = self.query.trim().to_string();
+        let provider = self.provider.clone();
+        let settings = self.settings.search.clone();
+        let id = self.next_search_id;
+        self.next_search_id = self.next_search_id.saturating_add(1);
+        self.pending_search_id = Some(id);
         self.mode = PanelMode::after_submit(&self.query);
-        match search(&self.provider, &self.query, &self.settings.search) {
+        self.status = "搜索中".to_string();
+        let tx = self.search_tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = search(&provider, &query, &settings).map_err(|err| err.to_string());
+            let _ = tx.send(SearchJobMessage { id, query, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_background_messages(&mut self) {
+        while let Ok(message) = self.search_rx.try_recv() {
+            self.apply_search_message(message);
+        }
+        while let Ok(message) = self.clipboard_list_rx.try_recv() {
+            self.apply_clipboard_list_message(message);
+        }
+        while let Ok(message) = self.clipboard_preview_rx.try_recv() {
+            self.apply_clipboard_preview_message(message);
+        }
+    }
+
+    fn apply_search_message(&mut self, message: SearchJobMessage) -> bool {
+        let id_matches = self.pending_search_id == Some(message.id);
+        if id_matches {
+            self.pending_search_id = None;
+        }
+        if !id_matches || self.query.trim() != message.query {
+            return false;
+        }
+
+        match message.result {
             Ok(results) => {
                 self.status = format!("{} 个结果", results.len());
                 self.results = results;
+                self.mode = PanelMode::Search;
             }
             Err(err) => {
                 self.status = format!("搜索失败：{err}");
                 self.results.clear();
             }
         }
+        true
+    }
+
+    fn apply_clipboard_list_message(&mut self, message: ClipboardListMessage) -> bool {
+        self.pending_clipboard_list = false;
+        match message.result {
+            Ok(items) => {
+                self.clipboard_items = items;
+                self.prune_clipboard_texture_cache();
+                self.status = "剪贴板".to_string();
+                true
+            }
+            Err(err) => {
+                self.clipboard_items.clear();
+                self.clipboard_texture_cache.clear();
+                self.pending_clipboard_previews.clear();
+                self.status = format!("剪贴板不可用：{err}");
+                false
+            }
+        }
+    }
+
+    fn apply_clipboard_preview_message(&mut self, message: ClipboardPreviewMessage) -> bool {
+        self.pending_clipboard_previews.remove(&message.raw_line);
+        let Some(item) = self
+            .clipboard_items
+            .iter_mut()
+            .find(|item| item.raw_line == message.raw_line)
+        else {
+            return false;
+        };
+        if let Ok(preview) = message.result {
+            item.image_preview = preview;
+            return item.image_preview.is_some();
+        }
+        false
+    }
+
+    fn request_clipboard_preview(&mut self, raw_line: &str, ctx: &egui::Context) {
+        if !self.pending_clipboard_previews.insert(raw_line.to_string()) {
+            return;
+        }
+        let raw_line = raw_line.to_string();
+        let tx = self.clipboard_preview_tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = load_image_preview(&raw_line).map_err(|err| err.to_string());
+            let _ = tx.send(ClipboardPreviewMessage { raw_line, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn prune_clipboard_texture_cache(&mut self) {
+        let keys = self
+            .clipboard_items
+            .iter()
+            .map(|item| item.raw_line.clone())
+            .collect::<Vec<_>>();
+        let capacity = clipboard_texture_cache_capacity(self.settings.clipboard.max_items, &keys);
+        let keep = keys.into_iter().take(capacity).collect::<HashSet<_>>();
+        self.clipboard_texture_cache
+            .retain(|raw_line, _| keep.contains(raw_line));
     }
 
     fn sync_mode_from_query(&mut self) {
         if self.query.trim().is_empty() {
             self.mode = PanelMode::Idle;
             self.results.clear();
-            if self.status.starts_with("搜索失败") || self.status.ends_with("个结果") {
+            self.pending_search_id = None;
+            if self.status.starts_with("搜索失败")
+                || self.status.ends_with("个结果")
+                || self.status == "搜索中"
+            {
                 self.status = "就绪".to_string();
             }
         }
@@ -1284,6 +1539,7 @@ impl eframe::App for LarjApp {
         }
 
         apply_style(ctx);
+        self.poll_background_messages();
         self.sync_mode_from_query();
 
         egui::CentralPanel::default()
@@ -1293,7 +1549,7 @@ impl eframe::App for LarjApp {
                     .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 184))
                     .inner_margin(egui::Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| match self.view {
-                        AppView::Launcher => self.render_launcher(ui),
+                        AppView::Launcher => self.render_launcher(ui, ctx),
                         AppView::Settings => self.render_settings_page(ui, ctx),
                         AppView::AppEditor => self.render_app_editor_page(ui),
                         AppView::Clipboard => self.render_clipboard_page(ui, ctx),
@@ -1303,20 +1559,20 @@ impl eframe::App for LarjApp {
 }
 
 impl LarjApp {
-    fn render_launcher(&mut self, ui: &mut egui::Ui) {
-        self.render_search_row(ui);
+    fn render_launcher(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.render_search_row(ui, ctx);
         self.render_search_index_status(ui);
         ui.add_space(8.0);
         thin_separator(ui);
         ui.add_space(8.0);
 
         match self.mode {
-            PanelMode::Idle => self.render_idle_grid(ui),
+            PanelMode::Idle => self.render_idle_grid(ui, ctx),
             PanelMode::Search => self.render_search_results(ui),
         }
     }
 
-    fn render_search_row(&mut self, ui: &mut egui::Ui) {
+    fn render_search_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let available_width = ui.available_width();
         let search_width = (available_width - 134.0).max(170.0);
         let search_layout = search_input_layout();
@@ -1335,7 +1591,7 @@ impl LarjApp {
                 response.has_focus(),
                 response.lost_focus(),
             ) {
-                self.run_search();
+                self.run_search(ctx);
             }
 
             ui.push_id("search-button", |ui| {
@@ -1343,7 +1599,7 @@ impl LarjApp {
                     .add_sized([52.0, 38.0], panel_button("搜索", true))
                     .clicked()
                 {
-                    self.run_search();
+                    self.run_search(ctx);
                 }
             });
 
@@ -1358,7 +1614,7 @@ impl LarjApp {
         });
     }
 
-    fn render_idle_grid(&mut self, ui: &mut egui::Ui) {
+    fn render_idle_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let metrics = launcher_card_metrics(self.settings.launcher.columns);
         egui::ScrollArea::vertical()
             .max_height(launcher_grid_max_height(
@@ -1388,7 +1644,7 @@ impl LarjApp {
                                 )
                                 .clicked()
                                 {
-                                    self.open_clipboard();
+                                    self.open_clipboard(ctx);
                                 }
                             });
                             grid_index += 1;
@@ -1546,7 +1802,7 @@ impl LarjApp {
                 .add_sized([66.0, 36.0], panel_button("刷新", false))
                 .clicked()
             {
-                self.open_clipboard();
+                self.open_clipboard(ctx);
             }
         });
 
@@ -1580,10 +1836,16 @@ impl LarjApp {
         ctx: &egui::Context,
         item: &ClipboardItem,
     ) -> Option<egui::TextureHandle> {
-        let preview = item.image_preview.as_ref()?;
+        if !matches!(item.kind, ClipboardItemKind::Image { .. }) {
+            return None;
+        }
         if let Some(texture) = self.clipboard_texture_cache.get(&item.raw_line) {
             return Some(texture.clone());
         }
+        let Some(preview) = item.image_preview.as_ref() else {
+            self.request_clipboard_preview(&item.raw_line, ctx);
+            return None;
+        };
 
         let image = egui::ColorImage::from_rgba_unmultiplied(
             [preview.width, preview.height],
@@ -1596,6 +1858,7 @@ impl LarjApp {
         );
         self.clipboard_texture_cache
             .insert(item.raw_line.clone(), texture.clone());
+        self.prune_clipboard_texture_cache();
         Some(texture)
     }
 
@@ -2116,6 +2379,27 @@ impl IconCache {
 
         self.textures.get(icon).and_then(Option::as_ref)
     }
+
+    fn prune_for_apps(&mut self, apps: &[AppEntry], clipboard_enabled: bool) {
+        let mut keep = apps
+            .iter()
+            .filter_map(|app| app.icon.as_deref())
+            .map(str::trim)
+            .filter(|icon| !icon.is_empty())
+            .map(ToOwned::to_owned)
+            .collect::<HashSet<_>>();
+        if clipboard_enabled {
+            keep.insert("edit-paste".to_string());
+        }
+        self.textures.retain(|icon, _| keep.contains(icon));
+    }
+}
+
+fn clipboard_texture_cache_capacity(max_items: usize, current_keys: &[String]) -> usize {
+    current_keys
+        .len()
+        .min(max_items)
+        .min(CLIPBOARD_TEXTURE_CACHE_LIMIT)
 }
 
 fn load_icon_texture(ctx: &egui::Context, icon: &str) -> Option<egui::TextureHandle> {

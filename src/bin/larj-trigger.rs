@@ -2,6 +2,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -55,17 +56,63 @@ fn run_daemon() -> Result<()> {
     )));
     let hotkey_state = state.clone();
     larj_rust::platform::trigger::spawn_hotkey_listener(settings.hotkey, move || {
-        if let Ok(mut state) = hotkey_state.lock() {
-            let _ = state.handle_result(Command::Toggle);
-        }
+        let _ = handle_command(hotkey_state.clone(), Command::Toggle);
     })?;
 
-    larj_rust::platform::trigger::ipc_listen(move |command| {
-        state
-            .lock()
-            .map(|mut state| state.handle(command))
-            .unwrap_or_else(|err| Response::Err(err.to_string()))
-    })
+    larj_rust::platform::trigger::ipc_listen(move |command| handle_command(state.clone(), command))
+}
+
+fn handle_command(state: Arc<Mutex<DaemonState>>, command: Command) -> Response {
+    let synchronous = matches!(command, Command::Quit);
+    let action = match state.lock() {
+        Ok(mut state) => state.plan(command),
+        Err(err) => return Response::Err(err.to_string()),
+    };
+    let action = match action {
+        Ok(action) => action,
+        Err(err) => return Response::Err(err.to_string()),
+    };
+
+    match action {
+        DaemonAction::Noop => Response::Ok,
+        DaemonAction::Status(response) => response,
+        DaemonAction::Reap(panel) => {
+            panel.reap_after_exit_notification();
+            Response::Ok
+        }
+        DaemonAction::Show(request) if synchronous || !request.panel_command.default_panel => {
+            let result = execute_show(request);
+            match state.lock() {
+                Ok(mut state) => state.finish_show(result),
+                Err(err) => Response::Err(err.to_string()),
+            }
+        }
+        DaemonAction::Show(request) => {
+            thread::spawn(move || {
+                let result = execute_show(request);
+                if let Ok(mut state) = state.lock() {
+                    let _ = state.finish_show(result);
+                }
+            });
+            Response::Ok
+        }
+        DaemonAction::Hide(panel) if synchronous => {
+            let result = panel.close();
+            match state.lock() {
+                Ok(mut state) => state.finish_hide(result),
+                Err(err) => Response::Err(err.to_string()),
+            }
+        }
+        DaemonAction::Hide(panel) => {
+            thread::spawn(move || {
+                let result = panel.close();
+                if let Ok(mut state) = state.lock() {
+                    let _ = state.finish_hide(result);
+                }
+            });
+            Response::Ok
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -73,6 +120,7 @@ struct DaemonState {
     panel: Option<PanelHandle>,
     panel_command: PanelCommand,
     settings: larj_rust::config::Settings,
+    operation: Option<DaemonOperation>,
 }
 
 impl DaemonState {
@@ -81,42 +129,34 @@ impl DaemonState {
             panel: None,
             panel_command,
             settings,
+            operation: None,
         }
     }
 
-    fn handle(&mut self, command: Command) -> Response {
-        self.handle_result(command)
-            .unwrap_or_else(|err| Response::Err(err.to_string()))
+    #[cfg(test)]
+    fn handle_result(&mut self, command: Command) -> Result<Response> {
+        let action = self.plan(command)?;
+        self.execute_action(action)
     }
 
-    fn handle_result(&mut self, command: Command) -> Result<Response> {
+    fn plan(&mut self, command: Command) -> Result<DaemonAction> {
         match command {
-            Command::Show => {
-                self.show_panel()?;
-                Ok(Response::Ok)
-            }
-            Command::Hide => {
-                self.hide_panel()?;
-                Ok(Response::Ok)
-            }
+            Command::Show => self.plan_show(),
+            Command::Hide | Command::Quit => self.plan_hide(),
             Command::Toggle => {
                 if self.panel_visible()? {
-                    self.hide_panel()?;
+                    self.plan_hide()
                 } else {
-                    self.show_panel()?;
+                    self.plan_show()
                 }
-                Ok(Response::Ok)
             }
             Command::Status => {
-                let panel_visible = self.panel_visible()?;
-                Ok(Response::Status {
+                let panel_visible =
+                    self.panel_visible()? || self.operation == Some(DaemonOperation::Showing);
+                Ok(DaemonAction::Status(Response::Status {
                     panel_visible,
                     pid: self.panel.as_ref().and_then(PanelHandle::pid),
-                })
-            }
-            Command::Quit => {
-                self.hide_panel()?;
-                Ok(Response::Ok)
+                }))
             }
             Command::PanelExiting { pid } => {
                 if self
@@ -124,57 +164,81 @@ impl DaemonState {
                     .as_ref()
                     .is_some_and(|panel| panel.pid() == Some(pid))
                 {
-                    self.panel = None;
+                    let panel = self.panel.take().expect("panel exists after pid match");
+                    Ok(DaemonAction::Reap(panel))
+                } else {
+                    Ok(DaemonAction::Noop)
                 }
-                Ok(Response::Ok)
             }
         }
+    }
+
+    #[cfg(test)]
+    fn execute_action(&mut self, action: DaemonAction) -> Result<Response> {
+        match action {
+            DaemonAction::Noop => Ok(Response::Ok),
+            DaemonAction::Status(response) => Ok(response),
+            DaemonAction::Reap(panel) => {
+                panel.reap_after_exit_notification();
+                Ok(Response::Ok)
+            }
+            DaemonAction::Show(request) => {
+                let result = execute_show(request);
+                Ok(self.finish_show(result))
+            }
+            DaemonAction::Hide(panel) => {
+                let result = panel.close();
+                Ok(self.finish_hide(result))
+            }
+        }
+    }
+
+    fn plan_show(&mut self) -> Result<DaemonAction> {
+        if self.operation.is_some() || self.panel_visible()? {
+            return Ok(DaemonAction::Noop);
+        }
+        self.refresh_settings();
+        self.operation = Some(DaemonOperation::Showing);
+        Ok(DaemonAction::Show(ShowRequest {
+            panel_command: self.panel_command.clone(),
+            settings: self.settings.clone(),
+        }))
+    }
+
+    fn plan_hide(&mut self) -> Result<DaemonAction> {
+        if self.operation.is_some() {
+            return Ok(DaemonAction::Noop);
+        }
+        let Some(panel) = self.panel.take() else {
+            return Ok(DaemonAction::Noop);
+        };
+        self.operation = Some(DaemonOperation::Hiding);
+        Ok(DaemonAction::Hide(panel))
     }
 
     fn panel_visible(&mut self) -> Result<bool> {
         let Some(panel) = self.panel.as_mut() else {
             return Ok(false);
         };
-        if panel.is_visible()? {
-            Ok(true)
-        } else {
-            self.panel = None;
-            Ok(false)
-        }
-    }
-
-    fn show_panel(&mut self) -> Result<()> {
-        if self.panel_visible()? {
-            return Ok(());
-        }
-        self.refresh_settings();
-
-        match self.try_show_hyprland_panel()? {
-            PanelShow::Started(panel) => {
-                self.panel = Some(panel);
-                return Ok(());
+        match panel {
+            PanelHandle::Direct(child) => {
+                if child.try_wait()?.is_none() {
+                    Ok(true)
+                } else {
+                    self.panel = None;
+                    Ok(false)
+                }
             }
-            PanelShow::StartedUntracked => return Ok(()),
-            PanelShow::NotUsed => {}
+            #[cfg(target_os = "linux")]
+            PanelHandle::Hyprland(panel) => {
+                if panel.refresh_visible()? {
+                    Ok(true)
+                } else {
+                    self.panel = None;
+                    Ok(false)
+                }
+            }
         }
-
-        let Some((program, args)) = self.panel_command.argv.split_first() else {
-            bail!("empty panel command");
-        };
-        let child = ProcessCommand::new(program)
-            .args(args)
-            .spawn()
-            .with_context(|| format!("spawn panel command {program}"))?;
-        self.panel = Some(PanelHandle::Direct(child));
-        Ok(())
-    }
-
-    fn hide_panel(&mut self) -> Result<()> {
-        let Some(panel) = self.panel.take() else {
-            return Ok(());
-        };
-        panel.close()?;
-        Ok(())
     }
 
     fn refresh_settings(&mut self) {
@@ -185,15 +249,73 @@ impl DaemonState {
         }
     }
 
-    fn try_show_hyprland_panel(&self) -> Result<PanelShow> {
-        #[cfg(target_os = "linux")]
-        {
-            show_hyprland_panel(&self.panel_command, &self.settings)
+    fn finish_show(&mut self, result: Result<PanelShow>) -> Response {
+        self.operation = None;
+        match result {
+            Ok(PanelShow::Started(panel)) => {
+                self.panel = Some(panel);
+                Response::Ok
+            }
+            Ok(PanelShow::StartedUntracked | PanelShow::NotUsed) => Response::Ok,
+            Err(err) => Response::Err(err.to_string()),
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Ok(PanelShow::NotUsed)
-        }
+    }
+
+    fn finish_hide(&mut self, result: Result<()>) -> Response {
+        self.operation = None;
+        result
+            .map(|()| Response::Ok)
+            .unwrap_or_else(|err| Response::Err(err.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonOperation {
+    Showing,
+    Hiding,
+}
+
+#[derive(Debug)]
+enum DaemonAction {
+    Noop,
+    Status(Response),
+    Show(ShowRequest),
+    Hide(PanelHandle),
+    Reap(PanelHandle),
+}
+
+#[derive(Debug, Clone)]
+struct ShowRequest {
+    panel_command: PanelCommand,
+    settings: larj_rust::config::Settings,
+}
+
+fn execute_show(request: ShowRequest) -> Result<PanelShow> {
+    match try_show_hyprland_panel(&request)? {
+        PanelShow::Started(panel) => return Ok(PanelShow::Started(panel)),
+        PanelShow::StartedUntracked => return Ok(PanelShow::StartedUntracked),
+        PanelShow::NotUsed => {}
+    }
+
+    let Some((program, args)) = request.panel_command.argv.split_first() else {
+        bail!("empty panel command");
+    };
+    let mut command = panel_process_command(program, args, request.panel_command.default_panel);
+    let child = command
+        .spawn()
+        .with_context(|| format!("spawn panel command {program}"))?;
+    Ok(PanelShow::Started(PanelHandle::Direct(child)))
+}
+
+fn try_show_hyprland_panel(request: &ShowRequest) -> Result<PanelShow> {
+    #[cfg(target_os = "linux")]
+    {
+        show_hyprland_panel(&request.panel_command, &request.settings)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = request;
+        Ok(PanelShow::NotUsed)
     }
 }
 
@@ -226,14 +348,6 @@ impl PanelHandle {
         }
     }
 
-    fn is_visible(&mut self) -> Result<bool> {
-        match self {
-            PanelHandle::Direct(child) => Ok(child.try_wait()?.is_none()),
-            #[cfg(target_os = "linux")]
-            PanelHandle::Hyprland(panel) => panel.refresh_visible(),
-        }
-    }
-
     fn close(self) -> Result<()> {
         match self {
             PanelHandle::Direct(mut child) => {
@@ -245,6 +359,25 @@ impl PanelHandle {
             PanelHandle::Hyprland(panel) => panel.close(),
         }
     }
+
+    fn reap_after_exit_notification(self) {
+        thread::spawn(move || match self {
+            PanelHandle::Direct(mut child) => {
+                let _ = child.wait();
+            }
+            #[cfg(target_os = "linux")]
+            PanelHandle::Hyprland(_) => {}
+        });
+    }
+}
+
+fn panel_process_command(program: &str, args: &[String], default_panel: bool) -> ProcessCommand {
+    let mut command = ProcessCommand::new(program);
+    command.args(args);
+    if default_panel {
+        command.env("LARJ_CLOSE_ON_FOCUS_LOSS", "1");
+    }
+    command
 }
 
 fn panel_command() -> Result<PanelCommand> {
@@ -281,13 +414,15 @@ struct HyprlandPanel {
 #[cfg(target_os = "linux")]
 impl HyprlandPanel {
     fn refresh_visible(&mut self) -> Result<bool> {
-        if let Some(client) = hyprland_panel_client()? {
+        let Some(client) = hyprland_panel_client()? else {
+            return Ok(false);
+        };
+        let visible = hyprland_client_is_visible_on_current_monitors(&client)?;
+        if visible {
             self.address = client.address;
             self.pid = client.pid;
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        Ok(visible)
     }
 
     fn close(self) -> Result<()> {
@@ -316,6 +451,9 @@ struct HyprlandClient {
     initial_class: Option<String>,
     title: Option<String>,
     pid: Option<u32>,
+    visible: Option<bool>,
+    at: Option<[i32; 2]>,
+    size: Option<[i32; 2]>,
 }
 
 #[cfg(target_os = "linux")]
@@ -383,7 +521,7 @@ fn hyprland_panel_geometry(
     )>,
 > {
     use larj_rust::layout::launcher_window_dimensions;
-    use larj_rust::platform::compositor::{parse_cursor_pos, parse_monitors, target_position};
+    use larj_rust::platform::compositor::{parse_cursor_pos, parse_monitors};
 
     let Some(cursor_raw) = hyprctl_output(["cursorpos", "-j"])? else {
         return Ok(None);
@@ -394,7 +532,7 @@ fn hyprland_panel_geometry(
     let cursor = parse_cursor_pos(&cursor_raw)?;
     let monitors = parse_monitors(&monitors_raw)?;
     let dimensions = launcher_window_dimensions(&settings.launcher);
-    let Some(position) = target_position(
+    let Some(position) = hyprland_premap_position(
         cursor,
         &monitors,
         dimensions.width as i32,
@@ -440,6 +578,32 @@ fn hyprland_exec_arg(
 }
 
 #[cfg(target_os = "linux")]
+fn hyprland_premap_position(
+    cursor: larj_rust::platform::compositor::CursorPos,
+    monitors: &[larj_rust::platform::compositor::MonitorGeometry],
+    window_width: i32,
+    window_height: i32,
+) -> Option<larj_rust::platform::compositor::WindowPosition> {
+    use larj_rust::platform::compositor::target_position;
+
+    let monitor = monitors
+        .iter()
+        .find(|monitor| {
+            cursor.x >= monitor.x
+                && cursor.x < monitor.x + monitor.width
+                && cursor.y >= monitor.y
+                && cursor.y < monitor.y + monitor.height
+        })
+        .or_else(|| monitors.first())?;
+    let global = target_position(cursor, monitors, window_width, window_height)?;
+
+    Some(larj_rust::platform::compositor::WindowPosition {
+        x: global.x - monitor.x,
+        y: global.y - monitor.y,
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn should_force_x11_backend_for_hyprland() -> bool {
     env::var_os("WINIT_UNIX_BACKEND").is_none_or(|value| value.is_empty())
         && env::var_os("DISPLAY").is_some_and(|value| !value.is_empty())
@@ -465,14 +629,25 @@ fn hyprland_panel_client() -> Result<Option<HyprlandClient>> {
     let Some(raw) = hyprctl_output(["clients", "-j"])? else {
         return Ok(None);
     };
-    parse_hyprland_panel_client(&raw)
+    let clients = parse_hyprland_panel_clients(&raw)?;
+    let monitors = hyprland_monitor_geometries().ok().flatten();
+    Ok(select_hyprland_panel_client(clients, monitors.as_deref()))
 }
 
 #[cfg(target_os = "linux")]
-fn parse_hyprland_panel_client(raw: &str) -> Result<Option<HyprlandClient>> {
-    let clients: Vec<HyprlandClient> =
-        serde_json::from_str(raw).context("parse Hyprland clients")?;
-    Ok(clients.into_iter().find(is_hyprland_panel_client))
+fn parse_hyprland_panel_clients(raw: &str) -> Result<Vec<HyprlandClient>> {
+    serde_json::from_str(raw).context("parse Hyprland clients")
+}
+
+#[cfg(target_os = "linux")]
+fn select_hyprland_panel_client(
+    clients: Vec<HyprlandClient>,
+    monitors: Option<&[larj_rust::platform::compositor::MonitorGeometry]>,
+) -> Option<HyprlandClient> {
+    clients
+        .into_iter()
+        .filter(is_hyprland_panel_client)
+        .find(|client| hyprland_client_is_visible_on_monitors(client, monitors))
 }
 
 #[cfg(target_os = "linux")]
@@ -480,6 +655,63 @@ fn is_hyprland_panel_client(client: &HyprlandClient) -> bool {
     client.class.as_deref() == Some("larj-rust")
         || client.initial_class.as_deref() == Some("larj-rust")
         || client.title.as_deref() == Some("Larj Rust")
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_client_is_visible_on_current_monitors(client: &HyprlandClient) -> Result<bool> {
+    let monitors = hyprland_monitor_geometries()?;
+    Ok(hyprland_client_is_visible_on_monitors(
+        client,
+        monitors.as_deref(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_monitor_geometries(
+) -> Result<Option<Vec<larj_rust::platform::compositor::MonitorGeometry>>> {
+    let Some(monitors_raw) = hyprctl_output(["monitors", "-j"])? else {
+        return Ok(None);
+    };
+    larj_rust::platform::compositor::parse_monitors(&monitors_raw).map(Some)
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_client_is_visible_on_monitors(
+    client: &HyprlandClient,
+    monitors: Option<&[larj_rust::platform::compositor::MonitorGeometry]>,
+) -> bool {
+    if client.visible == Some(false) {
+        return false;
+    }
+
+    let Some(monitors) = monitors else {
+        return client.visible.unwrap_or(true);
+    };
+    let (Some([x, y]), Some([width, height])) = (client.at, client.size) else {
+        return client.visible.unwrap_or(true);
+    };
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+
+    window_intersects_any_monitor(x, y, width, height, monitors)
+}
+
+#[cfg(target_os = "linux")]
+fn window_intersects_any_monitor(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    monitors: &[larj_rust::platform::compositor::MonitorGeometry],
+) -> bool {
+    let right = x.saturating_add(width);
+    let bottom = y.saturating_add(height);
+    monitors.iter().any(|monitor| {
+        let monitor_right = monitor.x.saturating_add(monitor.width);
+        let monitor_bottom = monitor.y.saturating_add(monitor.height);
+        x < monitor_right && right > monitor.x && y < monitor_bottom && bottom > monitor.y
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -500,7 +732,7 @@ fn wait_for_hyprland_panel(timeout: Duration) -> Result<Option<HyprlandPanel>> {
         if started.elapsed() >= timeout {
             return Ok(None);
         }
-        std::thread::sleep(Duration::from_millis(30));
+        thread::sleep(Duration::from_millis(30));
     }
 }
 
@@ -508,17 +740,61 @@ fn wait_for_hyprland_panel(timeout: Duration) -> Result<Option<HyprlandPanel>> {
 fn wait_for_hyprland_panel_gone(timeout: Duration) -> Result<()> {
     let started = Instant::now();
     while hyprland_panel_client()?.is_some() && started.elapsed() < timeout {
-        std::thread::sleep(Duration::from_millis(30));
+        thread::sleep(Duration::from_millis(30));
     }
     Ok(())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use larj_rust::layout::WindowDimensions;
-    use larj_rust::platform::compositor::WindowPosition;
+    #[cfg(target_os = "linux")]
+    use larj_rust::platform::compositor::{CursorPos, MonitorGeometry, WindowPosition};
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
+    use std::time::{Duration, Instant};
 
+    #[test]
+    fn direct_default_panel_command_closes_on_focus_loss() {
+        let command = panel_process_command("/tmp/larj-rust", &["--flag".to_string()], true);
+
+        assert_eq!(
+            command.get_envs().find_map(|(key, value)| {
+                (key == "LARJ_CLOSE_ON_FOCUS_LOSS").then(|| value.unwrap().to_str().unwrap())
+            }),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn custom_panel_command_does_not_force_focus_loss_behavior() {
+        let command = panel_process_command("/tmp/custom-panel", &[], false);
+
+        assert!(!command
+            .get_envs()
+            .any(|(key, _)| key == "LARJ_CLOSE_ON_FOCUS_LOSS"));
+    }
+
+    #[test]
+    fn duplicate_show_is_noop_while_show_operation_is_pending() {
+        let mut state = DaemonState::new(
+            PanelCommand {
+                argv: vec!["sleep".to_string(), "60".to_string()],
+                default_panel: false,
+            },
+            larj_rust::config::Settings::default(),
+        );
+
+        let first = state.plan_show().unwrap();
+        let second = state.plan_show().unwrap();
+
+        assert!(matches!(first, DaemonAction::Show(_)));
+        assert!(matches!(second, DaemonAction::Noop));
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn hyprland_exec_arg_prepositions_panel_before_mapping() {
         let arg = hyprland_exec_arg(
@@ -552,8 +828,176 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyprland_premap_position_uses_monitor_relative_coordinates() {
+        let monitors = vec![
+            MonitorGeometry {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            MonitorGeometry {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+
+        let position =
+            hyprland_premap_position(CursorPos { x: 3091, y: 619 }, &monitors, 326, 402).unwrap();
+
+        assert_eq!(position, WindowPosition { x: 1153, y: 418 });
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn hyprland_panel_from_missing_client_does_not_create_empty_handle() {
         assert!(hyprland_panel_from_client(None).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyprland_panel_client_selection_ignores_offscreen_clients() {
+        let clients = vec![
+            HyprlandClient {
+                address: Some("0xoffscreen".to_string()),
+                class: Some("larj-rust".to_string()),
+                initial_class: Some("larj-rust".to_string()),
+                title: Some("Larj Rust".to_string()),
+                pid: Some(100),
+                visible: Some(true),
+                at: Some([4350, 375]),
+                size: Some([326, 402]),
+            },
+            HyprlandClient {
+                address: Some("0xonscreen".to_string()),
+                class: Some("larj-rust".to_string()),
+                initial_class: Some("larj-rust".to_string()),
+                title: Some("Larj Rust".to_string()),
+                pid: Some(101),
+                visible: Some(true),
+                at: Some([571, 604]),
+                size: Some([326, 402]),
+            },
+        ];
+        let monitors = vec![
+            larj_rust::platform::compositor::MonitorGeometry {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            larj_rust::platform::compositor::MonitorGeometry {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+
+        let client = select_hyprland_panel_client(clients, Some(&monitors)).unwrap();
+
+        assert_eq!(client.address.as_deref(), Some("0xonscreen"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyprland_panel_client_selection_rejects_only_offscreen_client() {
+        let clients = vec![HyprlandClient {
+            address: Some("0xoffscreen".to_string()),
+            class: Some("larj-rust".to_string()),
+            initial_class: Some("larj-rust".to_string()),
+            title: Some("Larj Rust".to_string()),
+            pid: Some(100),
+            visible: Some(true),
+            at: Some([4350, 375]),
+            size: Some([326, 402]),
+        }];
+        let monitors = vec![
+            larj_rust::platform::compositor::MonitorGeometry {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            larj_rust::platform::compositor::MonitorGeometry {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+
+        assert!(select_hyprland_panel_client(clients, Some(&monitors)).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn window_intersection_accepts_partial_overlap() {
+        let monitors = vec![larj_rust::platform::compositor::MonitorGeometry {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }];
+
+        assert!(window_intersects_any_monitor(
+            1910, 500, 326, 402, &monitors
+        ));
+        assert!(!window_intersects_any_monitor(
+            1920, 500, 326, 402, &monitors
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panel_exiting_reaps_direct_child() {
+        let child = ProcessCommand::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut state = DaemonState::new(
+            PanelCommand {
+                argv: vec!["/tmp/larj-rust".to_string()],
+                default_panel: true,
+            },
+            larj_rust::config::Settings::default(),
+        );
+        state.panel = Some(PanelHandle::Direct(child));
+
+        state.handle_result(Command::PanelExiting { pid }).unwrap();
+
+        assert_child_reaped(pid);
+    }
+
+    #[cfg(unix)]
+    fn assert_child_reaped(pid: u32) {
+        let started = Instant::now();
+        loop {
+            if !child_is_zombie(pid) {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "child process {pid} remained zombie"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    fn child_is_zombie(pid: u32) -> bool {
+        let output = ProcessCommand::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            return false;
+        }
+        String::from_utf8_lossy(&output.stdout).contains('Z')
     }
 }

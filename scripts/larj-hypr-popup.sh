@@ -12,6 +12,8 @@ else
   TRIGGER="$DEBUG_TRIGGER"
 fi
 
+cd "$APP_DIR"
+
 wait_for_daemon() {
   for _ in {1..50}; do
     if "$TRIGGER" status >/dev/null 2>&1; then
@@ -27,7 +29,8 @@ ensure_daemon() {
     return 0
   fi
 
-  "$TRIGGER" >/dev/null 2>&1 &
+  nohup setsid "$TRIGGER" >/dev/null 2>&1 &
+  disown
   wait_for_daemon
 }
 

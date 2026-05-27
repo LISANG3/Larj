@@ -52,7 +52,7 @@ pub fn parse_cliphist_list(raw: &str, limit: usize) -> Vec<ClipboardItem> {
         .collect()
 }
 
-pub fn load_history(max_items: usize) -> Result<Vec<ClipboardItem>> {
+pub fn load_history_list(max_items: usize) -> Result<Vec<ClipboardItem>> {
     let output = Command::new("cliphist")
         .arg("list")
         .output()
@@ -62,12 +62,19 @@ pub fn load_history(max_items: usize) -> Result<Vec<ClipboardItem>> {
     }
 
     let raw = String::from_utf8_lossy(&output.stdout);
-    let mut items = parse_cliphist_list(&raw, max_items);
+    Ok(parse_cliphist_list(&raw, max_items))
+}
+
+pub fn load_image_preview(raw_line: &str) -> Result<Option<ClipboardImagePreview>> {
+    let bytes = decode_item(raw_line)?;
+    Ok(Some(image_preview_from_bytes(&bytes)?))
+}
+
+pub fn load_history(max_items: usize) -> Result<Vec<ClipboardItem>> {
+    let mut items = load_history_list(max_items)?;
     for item in &mut items {
         if matches!(item.kind, ClipboardItemKind::Image { .. }) {
-            item.image_preview = decode_item(&item.raw_line)
-                .ok()
-                .and_then(|bytes| image_preview_from_bytes(&bytes).ok());
+            item.image_preview = load_image_preview(&item.raw_line).ok().flatten();
         }
     }
     Ok(items)

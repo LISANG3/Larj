@@ -21,8 +21,16 @@ pub struct ClipboardImagePreview {
     pub rgba: Vec<u8>,
 }
 
-pub fn load_history(_max_items: usize) -> Result<Vec<ClipboardItem>> {
+pub fn load_history_list(_max_items: usize) -> Result<Vec<ClipboardItem>> {
     Err(anyhow!("Windows clipboard history: not implemented yet"))
+}
+
+pub fn load_image_preview(_raw_line: &str) -> Result<Option<ClipboardImagePreview>> {
+    Err(anyhow!("Windows clipboard history: not implemented yet"))
+}
+
+pub fn load_history(max_items: usize) -> Result<Vec<ClipboardItem>> {
+    load_history_list(max_items)
 }
 
 pub fn restore_item(_raw_line: &str, _auto_paste: bool) -> Result<()> {
