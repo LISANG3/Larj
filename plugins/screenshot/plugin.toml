@@ -1,0 +1,92 @@
+api_version = 1
+id = "screenshot"
+name = "截图"
+version = "1.1.0"
+author = "Larj"
+description = "区域 / 全屏 / 当前窗口截图（支持系统 grim+slurp 或自定义截图工具），自动复制剪贴板与历史预览"
+icon = "icon.png"
+
+[runtime]
+command = "python3"
+args = ["main.py"]
+linux_command = "python3"
+windows_command = "python"
+mode = "oneshot"
+timeout_ms = 8000
+
+[capabilities]
+search = true
+page = true
+tile = true
+action = false
+keep_open_on_blur = false
+
+[trigger]
+keywords = ["ss", "shot", "截图"]
+global_search = false
+debounce_ms = 120
+placeholder = "输入 region / full / win / 延时秒数 / 历史…"
+
+[permissions]
+clipboard_read = false
+clipboard_write = true
+open_path = true
+launch_exec = false
+
+[[settings]]
+key = "save_dir"
+label = "保存目录"
+kind = "string"
+default = "~/Pictures/Screenshots"
+description = "截图 PNG 文件保存路径（支持 ~ 展开）"
+
+[[settings]]
+key = "copy_to_clipboard"
+label = "复制到剪贴板"
+kind = "bool"
+default = true
+description = "截图完成后自动以 image/png 格式写入剪贴板（兼容 cliphist）"
+
+[[settings]]
+key = "save_to_file"
+label = "保存为文件"
+kind = "bool"
+default = true
+description = "将截图保存为本地 PNG 文件并记录到历史预览"
+
+[[settings]]
+key = "default_delay_ms"
+label = "默认关闭延迟 (ms)"
+kind = "int"
+default = 350
+min = 100
+max = 10000
+description = "点击截图后等待 Larj 面板收起的延迟时间（毫秒），避免把面板本身截进画面"
+
+[[settings]]
+key = "notify"
+label = "桌面通知"
+kind = "bool"
+default = true
+description = "截图完成或出错时发送系统通知"
+
+[[settings]]
+key = "filename_prefix"
+label = "文件名前缀"
+kind = "string"
+default = "screenshot"
+description = "保存文件的前缀，例如 screenshot-20261205-203000.png"
+
+[[settings]]
+key = "region_command"
+label = "自定义区域截图命令"
+kind = "string"
+default = ""
+description = "留空默认调用系统 slurp + grim；可填本机其他截图工具命令（支持 {output} 占位符，例如 flameshot gui -r > {output} 或直接填 flameshot gui）"
+
+[[settings]]
+key = "full_command"
+label = "自定义全屏截图命令"
+kind = "string"
+default = ""
+description = "留空默认调用系统 grim；可填本机其他全屏截图命令（支持 {output} 占位符）"

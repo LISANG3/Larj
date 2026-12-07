@@ -1,7 +1,8 @@
 use std::env;
-use std::process::Command;
 
 use anyhow::Result;
+
+use crate::platform::compositor::{lua_quote, run_hyprland_dispatch, HyprlandDispatch};
 
 pub fn activate_existing(window_title_substr: &str) -> Result<bool> {
     let needle = window_title_substr.trim();
@@ -10,13 +11,11 @@ pub fn activate_existing(window_title_substr: &str) -> Result<bool> {
     }
 
     let selector = format!("title:.*{}.*", escape_hyprland_regex(needle));
-    let Ok(status) = Command::new("hyprctl")
-        .args(["dispatch", "focuswindow", &selector])
-        .status()
-    else {
-        return Ok(false);
-    };
-    Ok(status.success())
+    Ok(run_hyprland_dispatch(&HyprlandDispatch::new(
+        format!("hl.dsp.focus({{ window = {} }})", lua_quote(&selector)),
+        "focuswindow",
+        selector,
+    )))
 }
 
 fn escape_hyprland_regex(value: &str) -> String {

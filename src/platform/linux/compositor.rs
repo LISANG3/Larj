@@ -1,12 +1,30 @@
+use std::env;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::config::{CompositorIntegration, Settings, WindowPlacement};
 use crate::layout::launcher_window_dimensions;
+use crate::layout::WindowDimensions;
+
+const DISPATCH_SYNTAX_UNKNOWN: u8 = 0;
+const DISPATCH_SYNTAX_LUA: u8 = 1;
+const DISPATCH_SYNTAX_LEGACY: u8 = 2;
+
+const ACTIVE_WINDOW_CACHE_TTL: Duration = Duration::from_millis(40);
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_millis(250);
+
+static DISPATCH_SYNTAX: AtomicU8 = AtomicU8::new(DISPATCH_SYNTAX_UNKNOWN);
+static LAYOUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_WINDOW_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct CursorPos {
@@ -38,8 +56,139 @@ pub struct WindowPosition {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HyprlandDispatch {
+    /// Hyprland 0.57+ 的 Lua 形式（hl.dsp.*）；hyprctl dispatch 会把参数
+    /// 交给 Lua 求值，传统 dispatcher 字符串在新版直接报语法错误。
+    pub lua: String,
+    /// 旧版 Hyprland 的传统 dispatcher 调用。
     pub action: &'static str,
     pub arg: String,
+}
+
+impl HyprlandDispatch {
+    pub fn new(lua: String, action: &'static str, arg: String) -> Self {
+        Self { lua, action, arg }
+    }
+}
+
+/// Lua 字符串字面量转义（命令里常见 shell_words 的单引号）。
+pub fn lua_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// 执行一条 Hyprland dispatch：优先使用已缓存的语法模式（Lua / 传统），
+/// 首次调用时自动探测并缓存，避免每次都多执行一次注定失败的子进程。
+pub fn run_hyprland_dispatch(dispatch: &HyprlandDispatch) -> bool {
+    match DISPATCH_SYNTAX.load(Ordering::Relaxed) {
+        DISPATCH_SYNTAX_LEGACY => {
+            if run_legacy_dispatch(dispatch) {
+                return true;
+            }
+            if run_lua_dispatch(dispatch) {
+                DISPATCH_SYNTAX.store(DISPATCH_SYNTAX_LUA, Ordering::Relaxed);
+                return true;
+            }
+            false
+        }
+        DISPATCH_SYNTAX_LUA => {
+            if run_lua_dispatch(dispatch) {
+                return true;
+            }
+            if run_legacy_dispatch(dispatch) {
+                DISPATCH_SYNTAX.store(DISPATCH_SYNTAX_LEGACY, Ordering::Relaxed);
+                return true;
+            }
+            false
+        }
+        _ => {
+            if run_lua_dispatch(dispatch) {
+                DISPATCH_SYNTAX.store(DISPATCH_SYNTAX_LUA, Ordering::Relaxed);
+                return true;
+            }
+            if run_legacy_dispatch(dispatch) {
+                DISPATCH_SYNTAX.store(DISPATCH_SYNTAX_LEGACY, Ordering::Relaxed);
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn run_lua_dispatch(dispatch: &HyprlandDispatch) -> bool {
+    Command::new("hyprctl")
+        .args(["dispatch", &dispatch.lua])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+fn run_legacy_dispatch(dispatch: &HyprlandDispatch) -> bool {
+    Command::new("hyprctl")
+        .args(["dispatch", dispatch.action, &dispatch.arg])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+fn hyprland_socket_paths() -> Vec<PathBuf> {
+    let Some(signature) = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|v| !v.is_empty())
+    else {
+        return Vec::new();
+    };
+    let mut paths = Vec::with_capacity(2);
+    if let Some(runtime_dir) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        paths.push(
+            PathBuf::from(runtime_dir)
+                .join("hypr")
+                .join(&signature)
+                .join(".socket.sock"),
+        );
+    }
+    paths.push(
+        PathBuf::from("/tmp/hypr")
+            .join(&signature)
+            .join(".socket.sock"),
+    );
+    paths
+}
+
+fn query_hyprland_socket(request: &str) -> Option<String> {
+    for path in hyprland_socket_paths() {
+        let Ok(mut stream) = UnixStream::connect(&path) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+        if stream.write_all(request.as_bytes()).is_err() {
+            continue;
+        }
+        let mut response = String::new();
+        if stream.read_to_string(&mut response).is_ok() && !response.trim().is_empty() {
+            return Some(response);
+        }
+    }
+    None
+}
+
+/// 优先直连 Hyprland IPC socket 查询 JSON（零 fork/exec），不可用时自动降级到 `hyprctl`。
+pub fn hyprland_json_query(command: &str) -> Option<String> {
+    if let Some(raw) = query_hyprland_socket(&format!("j/{command}")) {
+        return Some(raw);
+    }
+    let output = Command::new("hyprctl").args([command, "-j"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
 }
 
 pub fn parse_cursor_pos(raw: &str) -> Result<CursorPos> {
@@ -58,19 +207,23 @@ pub fn parse_active_window_is_panel(raw: &str) -> Result<bool> {
 }
 
 pub fn panel_is_active_window() -> bool {
-    let Ok(output) = Command::new("hyprctl")
-        .args(["activewindow", "-j"])
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
+    let cache = ACTIVE_WINDOW_CACHE.get_or_init(|| Mutex::new(None));
+    let now = Instant::now();
+    if let Ok(guard) = cache.lock() {
+        if let Some((timestamp, active)) = *guard {
+            if now.duration_since(timestamp) < ACTIVE_WINDOW_CACHE_TTL {
+                return active;
+            }
+        }
     }
-    let Ok(raw) = String::from_utf8(output.stdout) else {
-        return false;
-    };
-    parse_active_window_is_panel(&raw).unwrap_or(false)
+
+    let active = hyprland_json_query("activewindow")
+        .and_then(|raw| parse_active_window_is_panel(&raw).ok())
+        .unwrap_or(false);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((now, active));
+    }
+    active
 }
 
 pub fn read_startup_cursor_pos() -> Option<CursorPos> {
@@ -82,20 +235,63 @@ pub fn try_apply_startup_placement(settings: &Settings, startup_cursor: Option<C
         return;
     }
 
+    let generation = LAYOUT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let settings = settings.clone();
     thread::spawn(move || {
+        // daemon 预映射路径窗口即刻就位；直接 spawn 的回退路径窗口映射较慢，
+        // dispatch 在窗口出现前是空操作，因此轮询到窗口出现后再定位。
+        let mut mapped = false;
+        for _ in 0..60 {
+            if LAYOUT_GENERATION.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if panel_window_mapped() {
+                mapped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        if !mapped {
+            tracing::warn!("未检测到面板窗口，跳过 Hyprland 定位增强");
+            return;
+        }
+        tracing::info!("面板窗口已映射，应用 Hyprland 定位增强");
+
         let mut last_error = None;
         for delay in startup_placement_retry_delays() {
-            thread::sleep(delay);
+            if LAYOUT_GENERATION.load(Ordering::Acquire) != generation {
+                return;
+            }
             match apply_hyprland_startup_placement(&settings, startup_cursor) {
                 Ok(()) => return,
                 Err(err) => last_error = Some(err),
             }
+            thread::sleep(delay);
         }
         if let Some(err) = last_error {
             tracing::warn!("Hyprland 窗口定位增强不可用，已降级：{err}");
         }
     });
+}
+
+fn panel_window_size() -> Option<(i32, i32)> {
+    #[derive(serde::Deserialize)]
+    struct ClientInfo {
+        class: Option<String>,
+        size: Option<[i32; 2]>,
+    }
+
+    let raw = hyprland_json_query("clients")?;
+    serde_json::from_str::<Vec<ClientInfo>>(&raw)
+        .ok()?
+        .into_iter()
+        .find(|client| client.class.as_deref() == Some("larj-rust"))
+        .and_then(|client| client.size)
+        .map(|[w, h]| (w, h))
+}
+
+fn panel_window_mapped() -> bool {
+    panel_window_size().is_some()
 }
 
 pub fn try_apply_live_layout(settings: &Settings) {
@@ -109,6 +305,71 @@ pub fn try_apply_live_layout(settings: &Settings) {
             tracing::warn!("Hyprland 窗口布局更新不可用，已降级：{err}");
         }
     });
+}
+
+/// 面板视图切换后的窗口尺寸调整。Hyprland 下必须走 compositor dispatch：
+/// Wayland 客户端自调尺寸（InnerSize）会被组合器改写，无法收敛。
+/// 递增 `LAYOUT_GENERATION` 会立刻取消尚未完成的启动定位/旧 resize 线程，
+/// 且尺寸到位后立即提前退出，避免无意义的重复调度。
+pub fn try_apply_view_resize(settings: &Settings, dimensions: WindowDimensions) -> bool {
+    if !should_use_hyprland(settings) {
+        return false;
+    }
+
+    let generation = LAYOUT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    tracing::info!(
+        "视图尺寸调整（Hyprland dispatch）：{}x{}",
+        dimensions.width,
+        dimensions.height
+    );
+    thread::spawn(move || {
+        let dispatch = view_resize_dispatch(dimensions);
+        let retry_delays = [
+            Duration::from_millis(35),
+            Duration::from_millis(75),
+            Duration::from_millis(140),
+        ];
+        for (attempt, delay) in retry_delays
+            .iter()
+            .copied()
+            .chain(std::iter::once(Duration::ZERO))
+            .enumerate()
+        {
+            if LAYOUT_GENERATION.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let _ = run_hyprland_dispatch(&dispatch);
+            if attempt > 0
+                && panel_window_size()
+                    .is_some_and(|(w, h)| w == dimensions.width as i32 && h == dimensions.height as i32)
+            {
+                return;
+            }
+            if !delay.is_zero() {
+                thread::sleep(delay);
+                if panel_window_size()
+                    .is_some_and(|(w, h)| w == dimensions.width as i32 && h == dimensions.height as i32)
+                {
+                    return;
+                }
+            }
+        }
+    });
+    true
+}
+
+fn view_resize_dispatch(dimensions: WindowDimensions) -> HyprlandDispatch {
+    HyprlandDispatch::new(
+        format!(
+            "hl.dsp.window.resize({{ window = 'class:larj-rust', x = {}, y = {} }})",
+            dimensions.width, dimensions.height
+        ),
+        "resizewindowpixel",
+        format!(
+            "exact {} {},class:larj-rust",
+            dimensions.width, dimensions.height
+        ),
+    )
 }
 
 fn should_use_hyprland(settings: &Settings) -> bool {
@@ -162,9 +423,7 @@ fn apply_hyprland_live_layout(settings: &Settings) -> Result<()> {
         }
 
         for dispatch in settings_resize_dispatches(settings) {
-            let _ = Command::new("hyprctl")
-                .args(["dispatch", dispatch.action, &dispatch.arg])
-                .output();
+            let _ = run_hyprland_dispatch(&dispatch);
         }
         Ok(())
     }
@@ -179,14 +438,8 @@ fn apply_hyprland_placement(settings: &Settings, cursor_override: Option<CursorP
         Some(cursor) => cursor,
         None => read_hyprland_cursor_pos()?,
     };
-    let monitors_raw = String::from_utf8(
-        Command::new("hyprctl")
-            .args(["monitors", "-j"])
-            .output()
-            .context("读取 Hyprland 显示器列表")?
-            .stdout,
-    )
-    .context("Hyprland 显示器列表不是 UTF-8")?;
+    let monitors_raw =
+        hyprland_json_query("monitors").context("读取 Hyprland 显示器列表")?;
     let monitors = parse_monitors(&monitors_raw)?;
     let dimensions = launcher_window_dimensions(&settings.launcher);
     let position = target_position(
@@ -200,27 +453,22 @@ fn apply_hyprland_placement(settings: &Settings, cursor_override: Option<CursorP
     // Hyprland rules are best-effort. The UI must remain usable if these
     // commands are ignored because the window is not mapped yet.
     for dispatch in settings_placement_dispatches(settings, position, cursor) {
-        let _ = Command::new("hyprctl")
-            .args(["dispatch", dispatch.action, &dispatch.arg])
-            .output();
+        let _ = run_hyprland_dispatch(&dispatch);
     }
 
     Ok(())
 }
 
 fn read_hyprland_cursor_pos() -> Result<CursorPos> {
-    let cursor_raw = String::from_utf8(
-        Command::new("hyprctl")
-            .args(["cursorpos", "-j"])
-            .output()
-            .context("读取 Hyprland 鼠标位置")?
-            .stdout,
-    )
-    .context("Hyprland 鼠标位置不是 UTF-8")?;
+    let cursor_raw =
+        hyprland_json_query("cursorpos").context("读取 Hyprland 鼠标位置")?;
     parse_cursor_pos(&cursor_raw)
 }
 
 fn hyprctl_available() -> Result<bool> {
+    if !hyprland_socket_paths().is_empty() && query_hyprland_socket("version").is_some() {
+        return Ok(true);
+    }
     Ok(Command::new("hyprctl")
         .arg("version")
         .output()
@@ -231,18 +479,14 @@ fn hyprctl_available() -> Result<bool> {
 
 pub fn settings_resize_dispatches(settings: &Settings) -> Vec<HyprlandDispatch> {
     let dimensions = launcher_window_dimensions(&settings.launcher);
+    let resize = view_resize_dispatch(dimensions);
     vec![
-        HyprlandDispatch {
-            action: "setfloating",
-            arg: "class:larj-rust".to_string(),
-        },
-        HyprlandDispatch {
-            action: "resizewindowpixel",
-            arg: format!(
-                "exact {} {},class:larj-rust",
-                dimensions.width, dimensions.height
-            ),
-        },
+        HyprlandDispatch::new(
+            "hl.dsp.window.float({ window = 'class:larj-rust', action = 'enable' })".to_string(),
+            "setfloating",
+            "class:larj-rust".to_string(),
+        ),
+        resize,
     ]
 }
 
@@ -279,10 +523,14 @@ pub fn placement_dispatches_with_cursor_restore(
 ) -> Vec<HyprlandDispatch> {
     let mut dispatches =
         placement_dispatches_without_cursor_restore(selector, position, width, height);
-    dispatches.push(HyprlandDispatch {
-        action: "movecursor",
-        arg: format!("{} {}", cursor.x, cursor.y),
-    });
+    dispatches.push(HyprlandDispatch::new(
+        format!(
+            "hl.dsp.cursor.move({{ x = {}, y = {} }})",
+            cursor.x, cursor.y
+        ),
+        "movecursor",
+        format!("{} {}", cursor.x, cursor.y),
+    ));
     dispatches
 }
 
@@ -292,19 +540,30 @@ fn placement_dispatches_without_cursor_restore(
     width: u32,
     height: u32,
 ) -> Vec<HyprlandDispatch> {
+    let lua_selector = lua_quote(selector);
     vec![
-        HyprlandDispatch {
-            action: "setfloating",
-            arg: selector.to_string(),
-        },
-        HyprlandDispatch {
-            action: "resizewindowpixel",
-            arg: format!("exact {width} {height},{selector}"),
-        },
-        HyprlandDispatch {
-            action: "movewindowpixel",
-            arg: format!("exact {} {},{selector}", position.x, position.y),
-        },
+        HyprlandDispatch::new(
+            format!(
+                "hl.dsp.window.float({{ window = {lua_selector}, action = 'enable' }})"
+            ),
+            "setfloating",
+            selector.to_string(),
+        ),
+        HyprlandDispatch::new(
+            format!(
+                "hl.dsp.window.resize({{ window = {lua_selector}, x = {width}, y = {height} }})"
+            ),
+            "resizewindowpixel",
+            format!("exact {width} {height},{selector}"),
+        ),
+        HyprlandDispatch::new(
+            format!(
+                "hl.dsp.window.move({{ window = {lua_selector}, x = {}, y = {} }})",
+                position.x, position.y
+            ),
+            "movewindowpixel",
+            format!("exact {} {},{selector}", position.x, position.y),
+        ),
     ]
 }
 
@@ -453,7 +712,7 @@ mod tests {
         );
 
         assert!(dispatches.iter().any(|item| {
-            item.action == "resizewindowpixel" && item.arg == "exact 326 238,class:larj-rust"
+            item.action == "resizewindowpixel" && item.arg == "exact 356 260,class:larj-rust"
         }));
     }
 
@@ -466,10 +725,11 @@ mod tests {
         let dispatches = settings_resize_dispatches(&settings);
 
         assert!(dispatches.iter().any(|item| {
-            item.action == "resizewindowpixel" && item.arg == "exact 405 238,class:larj-rust"
+            item.action == "resizewindowpixel" && item.arg == "exact 444 260,class:larj-rust"
         }));
         assert!(!dispatches
             .iter()
             .any(|item| item.action == "movewindowpixel"));
     }
 }
+

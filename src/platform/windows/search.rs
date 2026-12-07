@@ -25,6 +25,7 @@ use crate::config::{SearchProviderPreference, SearchSettings};
 use crate::search::{backend_candidate_limit, filter_search_paths, SearchIndexState, SearchResult};
 
 const INDEX_PATH: &str = "config/search_index.sqlite";
+const TRIGRAM_SCHEMA_VERSION: i64 = 2;
 
 #[cfg(windows)]
 static INDEX_STATE: OnceLock<Mutex<SearchIndexState>> = OnceLock::new();
@@ -130,10 +131,22 @@ pub fn build_find_args(query: &str, roots: &[String]) -> Vec<String> {
 }
 
 pub fn search(
-    _provider: &SearchProvider,
+    provider: &SearchProvider,
     query: &str,
     settings: &SearchSettings,
 ) -> Result<Vec<SearchResult>> {
+    search_cancellable(provider, query, settings, || false)
+}
+
+pub fn search_cancellable(
+    _provider: &SearchProvider,
+    query: &str,
+    settings: &SearchSettings,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<SearchResult>> {
+    if cancelled() {
+        return Ok(Vec::new());
+    }
     let index = default_index_path();
     if !index.exists() {
         #[cfg(windows)]
@@ -146,6 +159,9 @@ pub fn search(
         .into_iter()
         .map(|result| result.path)
         .collect();
+    if cancelled() {
+        return Ok(Vec::new());
+    }
     Ok(
         filter_search_paths(paths, query, settings.max_results, settings, &[])
             .into_iter()
@@ -338,6 +354,14 @@ pub fn rebuild_index_at(rows: impl IntoIterator<Item = EfuRow>, path: &Path) -> 
     {
         let mut connection = Connection::open(&new_path)
             .with_context(|| format!("open index {}", new_path.display()))?;
+        // Temporary `.sqlite.new` file is atomically renamed on completion,
+        // so disabling journal/sync during bulk insert is safe and much faster.
+        connection.execute_batch(
+            "PRAGMA journal_mode = OFF;
+             PRAGMA synchronous = OFF;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -32000;",
+        )?;
         create_schema(&connection)?;
         let tx = connection
             .transaction()
@@ -371,47 +395,112 @@ pub fn search_index(path: &Path, query: &str, max_results: usize) -> Result<Vec<
     let prefix = format!("{query}%");
     let contains = format!("%{query}%");
 
-    if let Some(fts_query) = fts_prefix_query(&query) {
-        let mut statement = connection.prepare(
-            "WITH candidates(rowid, rank) AS (
-               SELECT rowid, bm25(files_fts) AS rank
-               FROM files_fts
-               WHERE files_fts MATCH ?1
-               UNION ALL
-               SELECT rowid, 0.0 AS rank
-               FROM files
-               WHERE lower(path) LIKE ?4
-             ),
-             ranked(rowid, rank) AS (
-               SELECT rowid, MIN(rank)
-               FROM candidates
-               GROUP BY rowid
-             )
-             SELECT files.path
-             FROM files
-             JOIN ranked ON ranked.rowid = files.rowid
-             ORDER BY
-               CASE
-                 WHEN lower(files.name) = ?2 THEN 3.0
-                 WHEN lower(files.name) LIKE ?3 THEN 1.5
-                 WHEN lower(files.path) LIKE ?4 THEN 0.5
-                 ELSE 0.0
-               END + files.boost DESC,
-               files.is_dir ASC,
-               files.path ASC,
-               ranked.rank ASC
-             LIMIT ?5",
-        )?;
-        let rows = statement.query_map(
-            params![fts_query, exact, prefix, contains, max_results],
-            |row| Ok(SearchResult { path: row.get(0)? }),
-        )?;
-        return rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("query search index");
+    let schema_version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap_or(0);
+
+    if schema_version >= TRIGRAM_SCHEMA_VERSION {
+        if let Some(trigram_query) = fts_trigram_query(&query) {
+            return search_index_trigram(
+                &connection,
+                &trigram_query,
+                &exact,
+                &prefix,
+                &contains,
+                max_results,
+            );
+        }
+    } else if let Some(fts_query) = fts_prefix_query(&query) {
+        return search_index_legacy_fts(
+            &connection,
+            &fts_query,
+            &exact,
+            &prefix,
+            &contains,
+            max_results,
+        );
     }
 
     search_index_like_only(&connection, &exact, &prefix, &contains, max_results)
+}
+
+fn search_index_trigram(
+    connection: &Connection,
+    fts_query: &str,
+    exact: &str,
+    prefix: &str,
+    contains: &str,
+    max_results: usize,
+) -> Result<Vec<SearchResult>> {
+    let mut statement = connection.prepare(
+        "SELECT files.path
+         FROM files_fts
+         JOIN files ON files.rowid = files_fts.rowid
+         WHERE files_fts MATCH ?1
+         ORDER BY
+           CASE
+             WHEN lower(files.name) = ?2 THEN 3.0
+             WHEN lower(files.name) LIKE ?3 THEN 1.5
+             WHEN lower(files.path) LIKE ?4 THEN 0.5
+             ELSE 0.0
+           END + files.boost DESC,
+           files.is_dir ASC,
+           files.path ASC,
+           bm25(files_fts) ASC
+         LIMIT ?5",
+    )?;
+    let rows = statement.query_map(
+        params![fts_query, exact, prefix, contains, max_results],
+        |row| Ok(SearchResult { path: row.get(0)? }),
+    )?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("query trigram search index")
+}
+
+fn search_index_legacy_fts(
+    connection: &Connection,
+    fts_query: &str,
+    exact: &str,
+    prefix: &str,
+    contains: &str,
+    max_results: usize,
+) -> Result<Vec<SearchResult>> {
+    let mut statement = connection.prepare(
+        "WITH candidates(rowid, rank) AS (
+           SELECT rowid, bm25(files_fts) AS rank
+           FROM files_fts
+           WHERE files_fts MATCH ?1
+           UNION ALL
+           SELECT rowid, 0.0 AS rank
+           FROM files
+           WHERE lower(path) LIKE ?4
+         ),
+         ranked(rowid, rank) AS (
+           SELECT rowid, MIN(rank)
+           FROM candidates
+           GROUP BY rowid
+         )
+         SELECT files.path
+         FROM files
+         JOIN ranked ON ranked.rowid = files.rowid
+         ORDER BY
+           CASE
+             WHEN lower(files.name) = ?2 THEN 3.0
+             WHEN lower(files.name) LIKE ?3 THEN 1.5
+             WHEN lower(files.path) LIKE ?4 THEN 0.5
+             ELSE 0.0
+           END + files.boost DESC,
+           files.is_dir ASC,
+           files.path ASC,
+           ranked.rank ASC
+         LIMIT ?5",
+    )?;
+    let rows = statement.query_map(
+        params![fts_query, exact, prefix, contains, max_results],
+        |row| Ok(SearchResult { path: row.get(0)? }),
+    )?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("query search index")
 }
 
 #[cfg(windows)]
@@ -508,8 +597,10 @@ fn create_schema(connection: &Connection) -> Result<()> {
           path,
           content='files',
           content_rowid='rowid',
-          tokenize='unicode61 remove_diacritics 1'
+          tokenize='trigram'
         );
+
+        PRAGMA user_version = 2;
 
         CREATE TRIGGER files_ai AFTER INSERT ON files BEGIN
           INSERT INTO files_fts(rowid, name, path) VALUES (new.rowid, new.name, new.path);
@@ -578,6 +669,22 @@ fn base_boost(path: &str, ext: Option<&str>) -> f64 {
         }
     }
     boost
+}
+
+fn fts_trigram_query(query: &str) -> Option<String> {
+    let tokens = query
+        .split_whitespace()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    if tokens.is_empty() || tokens.iter().any(|token| token.chars().count() < 3) {
+        return None;
+    }
+    let quoted = tokens
+        .into_iter()
+        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+        .collect::<Vec<_>>();
+    Some(quoted.join(" AND "))
 }
 
 fn fts_prefix_query(query: &str) -> Option<String> {
@@ -656,6 +763,64 @@ mod tests {
         assert_eq!(
             parse_csv_line(r#""C:\A, B\app.exe","a ""quoted"" value""#),
             vec![r"C:\A, B\app.exe", r#"a "quoted" value"#]
+        );
+    }
+
+    #[test]
+    fn trigram_query_requires_three_char_tokens() {
+        assert_eq!(fts_trigram_query("larj"), Some("\"larj\"".to_string()));
+        assert_eq!(
+            fts_trigram_query("larj help"),
+            Some("\"larj\" AND \"help\"".to_string())
+        );
+        assert_eq!(fts_trigram_query("ab"), None);
+        assert_eq!(fts_trigram_query("larj a"), None);
+    }
+
+    #[test]
+    fn trigram_search_uses_fts_virtual_index_without_full_files_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("search_index.sqlite");
+        let rows = parse_efu(
+            br#""Filename","Size","Date Modified","Date Created","Attributes"
+"C:\Apps\Larj.exe","100","","","32"
+"C:\Apps\OtherLarj.md","100","","","32"
+"# as &[u8],
+        )
+        .unwrap();
+        rebuild_index_at(rows, &index).unwrap();
+
+        let connection = Connection::open(&index).unwrap();
+        let mut stmt = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT files.path
+                 FROM files_fts
+                 JOIN files ON files.rowid = files_fts.rowid
+                 WHERE files_fts MATCH '\"larj\"'",
+            )
+            .unwrap();
+        let details = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("files_fts VIRTUAL TABLE INDEX")),
+            "expected FTS5 virtual table lookup, got: {details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("SEARCH files USING INTEGER PRIMARY KEY")),
+            "expected primary-key join on files, got: {details:?}"
+        );
+        assert!(
+            !details.iter().any(|line| line == "SCAN files"),
+            "unexpected full scan of files table: {details:?}"
         );
     }
 }

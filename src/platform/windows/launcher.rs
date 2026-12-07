@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 use anyhow::bail;
@@ -45,6 +45,10 @@ pub fn launch_app_entry(app: &AppEntry) -> Result<()> {
 
 pub fn open_path(path: &str) -> Result<()> {
     shell_execute(path, None)
+}
+
+pub fn rasterize_svg_to_png(_path: &Path, _size: u32) -> Option<Vec<u8>> {
+    None
 }
 
 #[cfg(windows)]

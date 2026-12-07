@@ -63,18 +63,26 @@ pub fn launch_exec(exec: &str) -> Result<()> {
 }
 
 pub fn launch_exec_with_args(exec: &str, args: Option<&str>) -> Result<()> {
+    let home = env::var_os("HOME").map(PathBuf::from);
     match launch_plan(exec, args)? {
         LaunchPlan::Direct { program, args } => {
-            Command::new(&program)
-                .args(&args)
+            let mut command = Command::new(&program);
+            command.args(&args);
+            if let Some(home) = &home {
+                command.current_dir(home);
+            }
+            command
                 .spawn()
                 .with_context(|| format!("launch {program}"))?;
         }
         LaunchPlan::Shell { command } => {
             let shell = user_shell();
-            Command::new(&shell)
-                .arg(shell_command_flag(&shell))
-                .arg(&command)
+            let mut shell_command = Command::new(&shell);
+            shell_command.arg(shell_command_flag(&shell)).arg(&command);
+            if let Some(home) = &home {
+                shell_command.current_dir(home);
+            }
+            shell_command
                 .spawn()
                 .with_context(|| format!("launch shell command {command} with {shell}"))?;
         }
@@ -125,7 +133,7 @@ fn command_needs_shell(command: &str) -> bool {
 }
 
 fn starts_with_env_assignment(command: &str) -> bool {
-    let Some(token) = command.trim_start().split_whitespace().next() else {
+    let Some(token) = command.split_whitespace().next() else {
         return false;
     };
     let Some((name, _)) = token.split_once('=') else {
@@ -189,8 +197,8 @@ fn contains_shell_operator(command: &str) -> bool {
 }
 
 fn ampersand_is_operator(previous: Option<char>, next: Option<char>) -> bool {
-    previous.map_or(true, |ch| ch.is_whitespace() || ch == '>' || ch == '&')
-        || next.map_or(true, |ch| ch.is_whitespace() || ch == '&')
+    previous.is_none_or(|ch| ch.is_whitespace() || ch == '>' || ch == '&')
+        || next.is_none_or(|ch| ch.is_whitespace() || ch == '&')
 }
 
 fn program_is_executable(program: &str) -> bool {
@@ -243,6 +251,101 @@ pub fn open_path(path: &str) -> Result<()> {
         .spawn()
         .with_context(|| format!("open {path}"))?;
     Ok(())
+}
+
+/// 将 Linux 图标主题中的 SVG 光栅化为 PNG 字节，并按路径+修改时间缓存到磁盘，
+/// 避免每次打开面板重复启动外部光栅化器。
+pub fn rasterize_svg_to_png(path: &Path, size: u32) -> Option<Vec<u8>> {
+    let size = size.clamp(16, 256);
+    let cache_path = svg_cache_file(path, size);
+    if let Some(cached) = cache_path
+        .as_ref()
+        .and_then(|cache| fs::read(cache).ok())
+        .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+    {
+        return Some(cached);
+    }
+
+    let png_bytes = run_rsvg_convert(path, size).or_else(|| run_resvg_cli(path, size))?;
+    if let Some(cache) = cache_path {
+        if let Some(parent) = cache.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = cache.with_extension("png.tmp");
+        if fs::write(&tmp, &png_bytes).is_ok() {
+            let _ = fs::rename(&tmp, &cache);
+        }
+    }
+    Some(png_bytes)
+}
+
+fn run_rsvg_convert(path: &Path, size: u32) -> Option<Vec<u8>> {
+    let dim = size.to_string();
+    let output = Command::new("rsvg-convert")
+        .args(["-a", "-w", &dim, "-h", &dim])
+        .arg(path)
+        .output()
+        .ok()?;
+    if output.status.success() && output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(output.stdout)
+    } else {
+        None
+    }
+}
+
+fn run_resvg_cli(path: &Path, size: u32) -> Option<Vec<u8>> {
+    let dim = size.to_string();
+    let tmp = env::temp_dir().join(format!(
+        "larj-svg-{}-{}.png",
+        std::process::id(),
+        fnv1a64(path.to_string_lossy().as_bytes())
+    ));
+    let status = Command::new("resvg")
+        .args(["-w", &dim, "-h", &dim])
+        .arg(path)
+        .arg(&tmp)
+        .status()
+        .ok()?;
+    let bytes = if status.success() {
+        fs::read(&tmp).ok()
+    } else {
+        None
+    };
+    let _ = fs::remove_file(&tmp);
+    bytes.filter(|data| data.starts_with(b"\x89PNG\r\n\x1a\n"))
+}
+
+fn svg_cache_file(path: &Path, size: u32) -> Option<PathBuf> {
+    let cache_root = env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })?;
+    let mtime = fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let hash = fnv1a64(path.to_string_lossy().as_bytes());
+    Some(
+        cache_root
+            .join("larj")
+            .join("icons")
+            .join(format!("{hash:016x}_{mtime}_{size}.png")),
+    )
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 #[cfg(test)]
@@ -309,6 +412,24 @@ mod tests {
     fn fish_shell_uses_login_command_flag() {
         assert_eq!(shell_command_flag("/usr/bin/fish"), "-lc");
         assert_eq!(shell_command_flag("sh"), "-c");
+    }
+
+    #[test]
+    fn rasterizes_minimal_svg_to_valid_png_when_tool_available() {
+        let dir = tempdir().unwrap();
+        let svg_path = dir.path().join("sample.svg");
+        fs::write(
+            &svg_path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#3b82f6"/></svg>"##,
+        )
+        .unwrap();
+
+        if let Some(png) = rasterize_svg_to_png(&svg_path, 48) {
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let decoded = image::load_from_memory(&png).unwrap();
+            assert_eq!(decoded.width(), 48);
+            assert_eq!(decoded.height(), 48);
+        }
     }
 
     fn wait_for_file_contents(path: &std::path::Path) -> String {

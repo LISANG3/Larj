@@ -85,6 +85,8 @@ pub struct LauncherSettings {
     pub columns: usize,
     #[serde(default = "default_launcher_rows")]
     pub rows: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tile_order: Vec<String>,
 }
 
 impl Default for LauncherSettings {
@@ -92,6 +94,7 @@ impl Default for LauncherSettings {
         Self {
             columns: default_launcher_columns(),
             rows: default_launcher_rows(),
+            tile_order: Vec::new(),
         }
     }
 }
@@ -108,6 +111,8 @@ pub fn default_launcher_rows() -> usize {
 pub struct ClipboardSettings {
     #[serde(default = "default_clipboard_enabled")]
     pub enabled: bool,
+    #[serde(default = "default_clipboard_pinned")]
+    pub pinned: bool,
     #[serde(default = "default_clipboard_max_items")]
     pub max_items: usize,
     #[serde(default = "default_clipboard_auto_paste")]
@@ -118,6 +123,7 @@ impl Default for ClipboardSettings {
     fn default() -> Self {
         Self {
             enabled: default_clipboard_enabled(),
+            pinned: default_clipboard_pinned(),
             max_items: default_clipboard_max_items(),
             auto_paste: default_clipboard_auto_paste(),
         }
@@ -125,6 +131,10 @@ impl Default for ClipboardSettings {
 }
 
 fn default_clipboard_enabled() -> bool {
+    true
+}
+
+fn default_clipboard_pinned() -> bool {
     true
 }
 
@@ -168,10 +178,102 @@ fn default_hotkey_enabled() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    #[default]
+    Light,
+    GlassLight,
+    Dark,
+    GlassDark,
+    Catppuccin,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    Blue,
+    Indigo,
+    Emerald,
+    Violet,
+    Rose,
+    Amber,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppearanceSettings {
+    #[serde(default)]
+    pub theme: ThemePreset,
+    #[serde(default)]
+    pub accent: AccentColor,
+    #[serde(default = "default_appearance_opacity")]
+    pub opacity: u8,
+    #[serde(default = "default_appearance_corner_radius")]
+    pub corner_radius: u8,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreset::Light,
+            accent: AccentColor::Blue,
+            opacity: default_appearance_opacity(),
+            corner_radius: default_appearance_corner_radius(),
+        }
+    }
+}
+
+fn default_appearance_opacity() -> u8 {
+    100
+}
+
+fn default_appearance_corner_radius() -> u8 {
+    14
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutostartSettings {
     #[serde(default)]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSettings {
+    #[serde(default = "default_plugins_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_plugin_dirs")]
+    pub dirs: Vec<String>,
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    #[serde(default)]
+    pub pinned: Vec<String>,
+    #[serde(default = "default_plugin_timeout_ms")]
+    pub default_timeout_ms: u64,
+}
+
+impl Default for PluginSettings {
+    fn default() -> Self {
+        Self {
+            enabled: default_plugins_enabled(),
+            dirs: default_plugin_dirs(),
+            disabled: Vec::new(),
+            pinned: Vec::new(),
+            default_timeout_ms: default_plugin_timeout_ms(),
+        }
+    }
+}
+
+fn default_plugins_enabled() -> bool {
+    true
+}
+
+pub fn default_plugin_dirs() -> Vec<String> {
+    vec!["plugins".to_string()]
+}
+
+pub fn default_plugin_timeout_ms() -> u64 {
+    5000
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +307,10 @@ pub struct Settings {
     #[serde(default)]
     pub autostart: AutostartSettings,
     #[serde(default)]
+    pub appearance: AppearanceSettings,
+    #[serde(default)]
+    pub plugins: PluginSettings,
+    #[serde(default)]
     pub custom_apps: Vec<CustomApp>,
 }
 
@@ -230,6 +336,8 @@ impl Default for Settings {
             clipboard: ClipboardSettings::default(),
             hotkey: HotkeySettings::default(),
             autostart: AutostartSettings::default(),
+            appearance: AppearanceSettings::default(),
+            plugins: PluginSettings::default(),
             custom_apps: Vec::new(),
         }
     }
@@ -490,5 +598,69 @@ exec = "kitty"
         assert_eq!(loaded.custom_apps[0].args, None);
         assert!(!loaded.custom_apps[0].is_folder);
         assert!(!loaded.custom_apps[0].prefer_activate_existing);
+    }
+
+    #[test]
+    fn appearance_settings_round_trip_and_default_for_existing_configs() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut settings = Settings::default();
+        settings.appearance.theme = ThemePreset::GlassDark;
+        settings.appearance.accent = AccentColor::Violet;
+        settings.appearance.opacity = 82;
+        settings.appearance.corner_radius = 16;
+
+        save_settings(&path, &settings).unwrap();
+        let loaded = load_settings(&path).unwrap();
+
+        assert_eq!(loaded.appearance.theme, ThemePreset::GlassDark);
+        assert_eq!(loaded.appearance.accent, AccentColor::Violet);
+        assert_eq!(loaded.appearance.opacity, 82);
+        assert_eq!(loaded.appearance.corner_radius, 16);
+    }
+
+    #[test]
+    fn plugin_settings_round_trip_and_default_for_existing_configs() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut settings = Settings::default();
+        settings.plugins.enabled = false;
+        settings.plugins.dirs = vec!["plugins".to_string(), "~/.config/larj/plugins".to_string()];
+        settings.plugins.disabled = vec!["demo".to_string()];
+        settings.plugins.pinned = vec!["quick_tools".to_string()];
+        settings.plugins.default_timeout_ms = 8000;
+
+        save_settings(&path, &settings).unwrap();
+        let loaded = load_settings(&path).unwrap();
+
+        assert!(!loaded.plugins.enabled);
+        assert_eq!(
+            loaded.plugins.dirs,
+            vec!["plugins".to_string(), "~/.config/larj/plugins".to_string()]
+        );
+        assert_eq!(loaded.plugins.disabled, vec!["demo".to_string()]);
+        assert_eq!(loaded.plugins.pinned, vec!["quick_tools".to_string()]);
+        assert_eq!(loaded.plugins.default_timeout_ms, 8000);
+    }
+
+    #[test]
+    fn glass_light_theme_tile_order_and_clipboard_pinned_round_trip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut settings = Settings::default();
+        settings.appearance.theme = ThemePreset::GlassLight;
+        settings.clipboard.pinned = false;
+        settings.launcher.tile_order = vec![
+            "plugin:screenshot".to_string(),
+            "plugin:clipboard".to_string(),
+            "app:kitty".to_string(),
+        ];
+
+        save_settings(&path, &settings).unwrap();
+        let loaded = load_settings(&path).unwrap();
+
+        assert_eq!(loaded.appearance.theme, ThemePreset::GlassLight);
+        assert!(!loaded.clipboard.pinned);
+        assert_eq!(loaded.launcher.tile_order, settings.launcher.tile_order);
     }
 }

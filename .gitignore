@@ -3,3 +3,7 @@
 /logs/*.log
 /.superpowers/
 config/settings.toml
+config/plugins/
+config/plugin_data/
+__pycache__/
+*.pyc

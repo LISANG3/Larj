@@ -4,5 +4,7 @@ pub mod clipboard;
 pub mod compositor;
 pub mod external_click;
 pub mod launcher;
+pub mod plugin_runtime;
 pub mod search;
+pub mod secret;
 pub mod trigger;

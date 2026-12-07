@@ -81,7 +81,7 @@ fn handle_command(state: Arc<Mutex<DaemonState>>, command: Command) -> Response 
             Response::Ok
         }
         DaemonAction::Show(request) if synchronous || !request.panel_command.default_panel => {
-            let result = execute_show(request);
+            let result = execute_show(*request);
             match state.lock() {
                 Ok(mut state) => state.finish_show(result),
                 Err(err) => Response::Err(err.to_string()),
@@ -89,7 +89,7 @@ fn handle_command(state: Arc<Mutex<DaemonState>>, command: Command) -> Response 
         }
         DaemonAction::Show(request) => {
             thread::spawn(move || {
-                let result = execute_show(request);
+                let result = execute_show(*request);
                 if let Ok(mut state) = state.lock() {
                     let _ = state.finish_show(result);
                 }
@@ -183,7 +183,7 @@ impl DaemonState {
                 Ok(Response::Ok)
             }
             DaemonAction::Show(request) => {
-                let result = execute_show(request);
+                let result = execute_show(*request);
                 Ok(self.finish_show(result))
             }
             DaemonAction::Hide(panel) => {
@@ -199,10 +199,10 @@ impl DaemonState {
         }
         self.refresh_settings();
         self.operation = Some(DaemonOperation::Showing);
-        Ok(DaemonAction::Show(ShowRequest {
+        Ok(DaemonAction::Show(Box::new(ShowRequest {
             panel_command: self.panel_command.clone(),
             settings: self.settings.clone(),
-        }))
+        })))
     }
 
     fn plan_hide(&mut self) -> Result<DaemonAction> {
@@ -279,7 +279,7 @@ enum DaemonOperation {
 enum DaemonAction {
     Noop,
     Status(Response),
-    Show(ShowRequest),
+    Show(Box<ShowRequest>),
     Hide(PanelHandle),
     Reap(PanelHandle),
 }
@@ -433,9 +433,16 @@ impl HyprlandPanel {
                 .and_then(|client| client.address)
         });
         if let Some(address) = target {
-            let _ = ProcessCommand::new("hyprctl")
-                .args(["dispatch", "closewindow", &format!("address:{address}")])
-                .output();
+            let _ = larj_rust::platform::compositor::run_hyprland_dispatch(
+                &larj_rust::platform::compositor::HyprlandDispatch::new(
+                    format!(
+                        "hl.dsp.window.close({{ window = {} }})",
+                        larj_rust::platform::compositor::lua_quote(&format!("address:{address}"))
+                    ),
+                    "closewindow",
+                    format!("address:{address}"),
+                ),
+            );
         }
         wait_for_hyprland_panel_gone(Duration::from_secs(3))?;
         Ok(())
@@ -468,11 +475,7 @@ fn show_hyprland_panel(
     let Some(exec_arg) = hyprland_panel_exec_arg(&panel_command.argv, settings)? else {
         return Ok(PanelShow::NotUsed);
     };
-    let output = ProcessCommand::new("hyprctl")
-        .args(["dispatch", "exec", &exec_arg])
-        .output()
-        .context("start panel through Hyprland exec")?;
-    if !output.status.success() {
+    if !larj_rust::platform::compositor::run_hyprland_dispatch(&exec_arg) {
         return Ok(PanelShow::NotUsed);
     }
 
@@ -498,7 +501,7 @@ fn should_use_hyprland_premap(settings: &larj_rust::config::Settings) -> bool {
 fn hyprland_panel_exec_arg(
     panel_command: &[String],
     settings: &larj_rust::config::Settings,
-) -> Result<Option<String>> {
+) -> Result<Option<larj_rust::platform::compositor::HyprlandDispatch>> {
     let Some((position, dimensions)) = hyprland_panel_geometry(settings)? else {
         return Ok(None);
     };
@@ -551,7 +554,7 @@ fn hyprland_exec_arg(
     dimensions: larj_rust::layout::WindowDimensions,
     force_x11_backend: bool,
     current_dir: Option<&Path>,
-) -> String {
+) -> larj_rust::platform::compositor::HyprlandDispatch {
     let mut command = Vec::with_capacity(panel_command.len() + 4);
     command.push("env".to_string());
     if force_x11_backend {
@@ -571,9 +574,22 @@ fn hyprland_exec_arg(
         })
         .unwrap_or(command);
 
-    format!(
-        "[float; size {} {}; move {} {}] {}",
-        dimensions.width, dimensions.height, position.x, position.y, command
+    // Hyprland 0.57 起 hyprctl dispatch 的参数交给 Lua 求值，预映射规则
+    // 走 hl.dsp.exec_cmd 的 rules 表；旧版仍是 [rules] 前缀的传统 exec。
+    let rules = format!(
+        "{{ float = true, size = {{{}, {}}}, move = {{{}, {}}} }}",
+        dimensions.width, dimensions.height, position.x, position.y
+    );
+    larj_rust::platform::compositor::HyprlandDispatch::new(
+        format!(
+            "hl.dsp.exec_cmd({}, {rules})",
+            larj_rust::platform::compositor::lua_quote(&command)
+        ),
+        "exec",
+        format!(
+            "[float; size {} {}; move {} {}] {}",
+            dimensions.width, dimensions.height, position.x, position.y, command
+        ),
     )
 }
 
@@ -611,6 +627,11 @@ fn should_force_x11_backend_for_hyprland() -> bool {
 
 #[cfg(target_os = "linux")]
 fn hyprctl_output<const N: usize>(args: [&str; N]) -> Result<Option<String>> {
+    if let [cmd, "-j"] = args.as_slice() {
+        if let Some(raw) = larj_rust::platform::compositor::hyprland_json_query(cmd) {
+            return Ok(Some(raw));
+        }
+    }
     let output = match ProcessCommand::new("hyprctl").args(args).output() {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -797,7 +818,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn hyprland_exec_arg_prepositions_panel_before_mapping() {
-        let arg = hyprland_exec_arg(
+        let dispatch = hyprland_exec_arg(
             &["/tmp/Larj App/larj-rust".to_string(), "--flag".to_string()],
             WindowPosition { x: 416, y: 463 },
             WindowDimensions {
@@ -808,8 +829,16 @@ mod tests {
             Some(Path::new("/home/lis/Larj/Larj-rust")),
         );
 
-        assert!(arg.starts_with("[float; size 326 402; move 416 463] "));
-        let command = arg
+        assert!(dispatch.lua.starts_with(
+            "hl.dsp.exec_cmd('cd /home/lis/Larj/Larj-rust && env"
+        ));
+        assert!(dispatch.lua.ends_with(
+            "--flag', { float = true, size = {326, 402}, move = {416, 463} })"
+        ));
+        assert_eq!(dispatch.action, "exec");
+        assert!(dispatch.arg.starts_with("[float; size 326 402; move 416 463] "));
+        let command = dispatch
+            .arg
             .strip_prefix("[float; size 326 402; move 416 463] ")
             .unwrap();
         assert_eq!(

@@ -21,7 +21,13 @@ fn test_settings(root: &std::path::Path) -> SearchSettings {
 #[test]
 fn plocate_args_are_case_insensitive_and_limited() {
     let args = build_plocate_args("readme", 10);
-    assert_eq!(args, vec!["-i", "-l", "10", "readme"]);
+    assert_eq!(args, vec!["-i", "-l", "10", "--", "readme"]);
+}
+
+#[test]
+fn plocate_args_treat_dash_prefixed_query_as_pattern() {
+    let args = build_plocate_args("-zed", 10);
+    assert_eq!(args, vec!["-i", "-l", "10", "--", "-zed"]);
 }
 
 #[test]
@@ -34,13 +40,54 @@ fn fd_args_search_absolute_paths_under_roots() {
             "--color",
             "never",
             "--hidden",
-            "--follow",
+            "--fixed-strings",
+            "--ignore-case",
             "--max-results",
             "10",
+            "--",
             "readme",
             "/home/lis",
         ]
     );
+}
+
+#[test]
+fn search_handles_dash_prefixed_query_without_flag_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("-leading-dash.txt");
+    std::fs::write(&path, "hit").unwrap();
+    let find_bin = find_in_path("find").unwrap();
+    let provider = SearchProvider::Find {
+        bin: find_bin.display().to_string(),
+    };
+
+    let results = search(&provider, "-leading", &test_settings(dir.path())).unwrap();
+
+    assert_eq!(
+        results,
+        vec![SearchResult {
+            path: path.display().to_string()
+        }]
+    );
+}
+
+#[test]
+fn plocate_no_match_exit_is_empty_result_not_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("fake-plocate");
+    std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let provider = SearchProvider::Plocate {
+        bin: fake.display().to_string(),
+    };
+    let results = search(&provider, "anything", &test_settings(dir.path())).unwrap();
+
+    assert!(results.is_empty());
 }
 
 #[test]
@@ -60,10 +107,18 @@ fn auto_provider_falls_back_to_find_when_plocate_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("中文-search-target.txt");
     std::fs::write(&path, "hit").unwrap();
-    let false_bin = find_in_path("false").unwrap();
+    // Exit code 1 with stderr output is a real failure, not "no match".
+    let failing_plocate = dir.path().join("failing-plocate");
+    std::fs::write(&failing_plocate, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&failing_plocate, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
     let find_bin = find_in_path("find").unwrap();
     let provider = SearchProvider::Auto {
-        plocate: Some(false_bin.display().to_string()),
+        plocate: Some(failing_plocate.display().to_string()),
         fd: None,
         find: Some(find_bin.display().to_string()),
     };

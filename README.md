@@ -5,12 +5,17 @@ Larj Rust 是一个 Rust + egui 编写的桌面快捷面板，目标是在 Linux
 ## 功能
 
 - 应用面板：按配置显示常用应用，支持从系统 `.desktop` 条目添加应用。
+- 添加应用：面板分“从已安装添加 / 手动填写”两个标签页；“从已安装添加”提供专用搜索框（打开即聚焦、回车直接添加第一个匹配）和带真实图标的列表，每行“添加”按钮一键入库，可连续添加多个；点击列表行则预填表单进入“手动填写”微调。设置、添加应用等子页面会自动加宽窗口，返回启动器时恢复。
 - 文件搜索：Linux 优先使用 `plocate`，失败时降级到 `fd`/`fdfind`，最后使用 `find`；Windows 使用 Everything EFU 导出和本地 SQLite FTS5 索引。
-- 剪贴板历史：Linux 读取 `cliphist` 历史，支持文本和截图图片预览；Windows 端首版暂不启用剪贴板历史。
+- 实时搜索：在搜索框输入即自动搜索（220ms 防抖），同时匹配面板应用名称，结果分“应用/文件”两组展示；`↑↓` 选择、`Enter` 打开、`Esc` 清空。实时搜索仅在检测到 `plocate` 时启用（索引查询毫秒级返回）；未检测到 plocate 时按 `Enter` 手动搜索，避免全盘遍历型后端拖垮 CPU。
+- 搜索结果操作：右键结果可选择“打开 / 打开所在文件夹 / 复制路径”；点击启动应用或打开文件后面板自动收起。
+- 剪贴板历史：Linux 读取 `cliphist` 历史，支持文本和截图图片预览，支持关键字筛选；右键条目可“粘贴并关闭 / 仅复制 / 删除该条”，数字键 `1-9` 快速粘贴对应条目；Windows 端首版暂不启用剪贴板历史。
 - 自动粘贴：Linux 选中剪贴板项后，用 `wl-copy` 恢复内容，并可通过 `wtype` 自动发送 `Ctrl+V`。
+- 状态反馈：面板底部常驻状态栏，显示操作结果（启动失败、结果数量等）与当前页面的快捷键提示。
+- 插件系统：支持清单驱动（`plugin.toml`）+ 进程外 JSON 协议的自定义插件，可用任意语言（Python / Shell / PowerShell / Node / Rust / 可执行文件）编写；支持关键词搜索扩展、声明式交互页面、一键动作与独立窗口，可在“偏好设置 → 插件管理”中开关、固定到主页、配置参数、导入目录或使用内置“新建脚本插件向导”一键生成插件。
 - 布局配置：不直接设置窗口宽高，而是通过启动器列数、行数计算面板尺寸。
 - Trigger daemon：`larj-trigger` 负责全局热键、IPC、面板生命周期和二次触发关闭。
-- Hyprland 集成：项目脚本负责确保 trigger daemon 运行并转发 toggle；daemon 负责浮动、定位和二次触发关闭。
+- Hyprland 集成：项目脚本负责确保 trigger daemon 运行并转发 toggle；daemon 负责浮动、定位和二次触发关闭。兼容 Hyprland 0.57 的 Lua dispatch（`hl.dsp.*`）并自动回退旧版 dispatcher 语法；适配过的调用：exec 预映射、float/resize/move 定位、closewindow、focuswindow、movecursor。
 
 ## 依赖
 
@@ -217,6 +222,33 @@ is_folder = true
 
 ```bash
 cargo run --bin larj-rust -- import --from /path/to/old/Larj/config
+```
+
+## 插件系统
+
+插件默认放在 `plugins/<plugin_id>/` 目录下，也可通过 `config/settings.toml` 中的 `[plugins]` 段配置额外插件目录与超时时间：
+
+```toml
+[plugins]
+enabled = true
+dirs = ["plugins"]
+disabled = []
+pinned = []
+default_timeout_ms = 5000
+```
+
+在面板中进入“偏好设置”→ 顶部切换到“插件管理”，即可：
+
+- 点击 **+ 新建脚本** 使用内置向导快速生成 Python 搜索/交互页或 Shell 动作/搜索插件并直接编辑脚本。
+- 点击 **导入** 将包含 `plugin.toml` 的本地插件目录导入到 `plugins/`。
+- 启用/禁用插件、固定到主页网格、动态配置插件参数（`secret` 类型参数独立隔离存储，不写入普通配置和日志）。
+
+命令行调试工具：
+
+```bash
+cargo run --bin larj-rust -- plugin list
+cargo run --bin larj-rust -- plugin init my_tool --template page-python --name "我的工具" --keyword mt
+cargo run --bin larj-rust -- plugin test my_tool "hello"
 ```
 
 ## 本地验证

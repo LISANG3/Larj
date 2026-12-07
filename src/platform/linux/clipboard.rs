@@ -89,6 +89,54 @@ pub fn restore_item(raw_line: &str, auto_paste: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn copy_text(text: &str) -> Result<()> {
+    copy_to_clipboard(text.as_bytes(), Some("text/plain;charset=utf-8"))
+}
+
+pub fn paste_text(text: &str) -> Result<()> {
+    copy_text(text)?;
+    spawn_wtype_paste(350)
+}
+
+pub fn read_text() -> Result<Option<String>> {
+    let output = match Command::new("wl-paste").arg("--no-newline").output() {
+        Ok(output) => output,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).context("运行 wl-paste"),
+    };
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
+}
+
+pub fn delete_history_item(raw_line: &str) -> Result<()> {
+    let mut child = Command::new("cliphist")
+        .arg("delete")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("运行 cliphist delete")?;
+    {
+        let stdin = child.stdin.as_mut().context("打开 cliphist delete stdin")?;
+        stdin
+            .write_all(raw_line.as_bytes())
+            .context("写入 cliphist 删除项")?;
+        stdin.write_all(b"\n").context("写入 cliphist 换行")?;
+    }
+
+    let output = child.wait_with_output().context("等待 cliphist delete")?;
+    if !output.status.success() {
+        bail!("cliphist delete 失败");
+    }
+    Ok(())
+}
+
 fn parse_item_kind(preview: &str) -> ClipboardItemKind {
     let trimmed = preview.trim();
     let lower = trimmed.to_ascii_lowercase();

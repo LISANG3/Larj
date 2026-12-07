@@ -1294,6 +1294,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "image",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

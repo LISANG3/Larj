@@ -5,13 +5,15 @@ pub const MAX_LAUNCHER_COLUMNS: usize = 8;
 pub const MIN_LAUNCHER_ROWS: usize = 1;
 pub const MAX_LAUNCHER_ROWS: usize = 6;
 
-pub const LAUNCHER_TILE_WIDTH: u32 = 91;
-pub const LAUNCHER_CARD_HEIGHT: u32 = 76;
-pub const LAUNCHER_HORIZONTAL_SPACING: u32 = 4;
-pub const LAUNCHER_VERTICAL_SPACING: u32 = 6;
-pub const WINDOW_HORIZONTAL_CHROME: u32 = 29;
-pub const WINDOW_VERTICAL_CHROME: u32 = 80;
-pub const MIN_WINDOW_WIDTH: u32 = 326;
+pub const LAUNCHER_TILE_WIDTH: u32 = 98;
+pub const LAUNCHER_CARD_HEIGHT: u32 = 78;
+pub const LAUNCHER_HORIZONTAL_SPACING: u32 = 8;
+pub const LAUNCHER_VERTICAL_SPACING: u32 = 8;
+pub const WINDOW_HORIZONTAL_CHROME: u32 = 28;
+pub const WINDOW_VERTICAL_CHROME: u32 = 96;
+pub const MIN_WINDOW_WIDTH: u32 = 356;
+pub const MIN_EDITOR_WIDTH: u32 = 640;
+pub const MIN_EDITOR_HEIGHT: u32 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowDimensions {
@@ -42,6 +44,14 @@ pub fn launcher_window_dimensions(settings: &LauncherSettings) -> WindowDimensio
     }
 }
 
+pub fn editor_window_dimensions(settings: &LauncherSettings) -> WindowDimensions {
+    let launcher = launcher_window_dimensions(settings);
+    WindowDimensions {
+        width: launcher.width.max(MIN_EDITOR_WIDTH),
+        height: launcher.height.max(MIN_EDITOR_HEIGHT),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,10 +63,37 @@ mod tests {
         assert_eq!(
             dimensions,
             WindowDimensions {
-                width: 500,
-                height: 320
+                width: 550,
+                height: 346
             }
         );
+    }
+
+    #[test]
+    fn editor_pages_get_a_wider_floor_than_the_launcher() {
+        let dimensions = editor_window_dimensions(&LauncherSettings::default());
+
+        assert_eq!(
+            dimensions,
+            WindowDimensions {
+                width: 640,
+                height: 500
+            }
+        );
+    }
+
+    #[test]
+    fn editor_dimensions_never_shrink_below_launcher_dimensions() {
+        let wide = LauncherSettings {
+            columns: 8,
+            rows: 6,
+            tile_order: Vec::new(),
+        };
+        let launcher = launcher_window_dimensions(&wide);
+        let editor = editor_window_dimensions(&wide);
+
+        assert_eq!(editor.width, launcher.width);
+        assert_eq!(editor.height, launcher.height);
     }
 
     #[test]
@@ -64,6 +101,7 @@ mod tests {
         let dimensions = launcher_window_dimensions(&LauncherSettings {
             columns: 1,
             rows: 99,
+            tile_order: Vec::new(),
         });
 
         assert_eq!(

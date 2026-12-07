@@ -36,3 +36,19 @@ pub fn load_history(max_items: usize) -> Result<Vec<ClipboardItem>> {
 pub fn restore_item(_raw_line: &str, _auto_paste: bool) -> Result<()> {
     Err(anyhow!("Windows clipboard history: not implemented yet"))
 }
+
+pub fn copy_text(_text: &str) -> Result<()> {
+    Err(anyhow!("Windows clipboard: not implemented yet"))
+}
+
+pub fn paste_text(_text: &str) -> Result<()> {
+    Err(anyhow!("Windows clipboard: not implemented yet"))
+}
+
+pub fn read_text() -> Result<Option<String>> {
+    Ok(None)
+}
+
+pub fn delete_history_item(_raw_line: &str) -> Result<()> {
+    Err(anyhow!("Windows clipboard history: not implemented yet"))
+}
